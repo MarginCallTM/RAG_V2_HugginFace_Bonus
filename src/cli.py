@@ -121,6 +121,83 @@ class RagCli:
         print(f"Saved semantic index to {saved_path}")
         print(f"Completed in {perf_counter() - started:.2f} seconds")
 
+    def index_incremental(
+        self,
+        raw_dir: str = "data/raw",
+        processed_dir: str = "data/processed",
+        max_chunk_size: int = 2000,
+        batch_size: int = 32,
+        max_tokens: int = 256,
+    ) -> None:
+        """Build or udpate a complete CPU index generation"""
+        integer_options = {
+            "max_chunk_size": max_chunk_size,
+            "batch_size": batch_size,
+            "max_tokens": max_tokens,
+        }
+
+        for name, value in integer_options.items():
+            if type(value) is not int:
+                raise CliError(f"{name} must be an integer")
+
+        if not 1 <= max_chunk_size <= 2000:
+            raise CliError("max_chunk_size must be between 1 and 2000")
+
+        started = perf_counter()
+
+        try:
+            from src.embeddings import EmbeddingConfig, SemanticEncoder
+            from src.indexing_service import (
+                create_initial_generation,
+                update_active_generation,
+            )
+
+            config = EmbeddingConfig(
+                batch_size=batch_size,
+                max_tokens=max_tokens,
+            )
+            directory = Path(str(processed_dir))
+            source = Path(str(raw_dir))
+            has_active_reference = (directory / "current.json").exists()
+
+            print("Loading MiniLM on CPU...", flush=True)
+            encoder = SemanticEncoder(config)
+
+            if has_active_reference:
+                print("Updating the active generation...", flush=True)
+                reference, changes = update_active_generation(
+                    raw_dir=source,
+                    project_root=Path.cwd(),
+                    processed_dir=directory,
+                    encoder=encoder,
+                    max_chunk_size=max_chunk_size,
+                )
+
+                print(
+                    "Files: "
+                    f"{len(changes.unchanged)} unchanged, "
+                    f"{len(changes.added)} added, "
+                    f"{len(changes.modified)} modified, "
+                    f"{len(changes.deleted)} deleted"
+                )
+            else:
+                print("Building the first generation...", flush=True)
+                reference = create_initial_generation(
+                    raw_dir=source,
+                    project_root=Path.cwd(),
+                    processed_dir=directory,
+                    encoder=encoder,
+                    max_chunk_size=max_chunk_size,
+                )
+
+        except (OSError, ValueError, RuntimeError, ImportError) as error:
+            raise CliError(
+                f"Incremental indexing failed: {error}"
+            ) from error
+
+        print(f"Active generation: {reference.generation_id}")
+        print(f"Completed in {perf_counter() - started:.2f} seconds")
+
     def search(
         self,
         query: str,

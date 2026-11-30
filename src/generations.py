@@ -126,3 +126,76 @@ def prepare_generation(
         raise ValueError("Saved generation differs from the prepared data")
 
     return reference, directory
+
+
+def activate_generation(
+    processed_dir: Path,
+    reference: GenerationReference,
+) -> Path:
+    """Validate a saved generation and publish its active reference."""
+    reference = GenerationReference.model_validate(
+        reference.model_dump(),
+    )
+
+    directory = (
+        processed_dir / "generations" / reference.generation_id
+    )
+
+    manifest = load_manifest(directory / "manifest.json")
+    index = load_index(directory)
+    semantic_data, vectors = load_semantic_index(
+        directory / "semantic_index.pt",
+    )
+
+    validate_generation(
+        manifest,
+        index,
+        semantic_data,
+        vectors,
+    )
+
+    target = processed_dir / "current.json"
+    temporary = processed_dir / "current.json.tmp"
+
+    temporary.write_text(
+        reference.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+    temporary.replace(target)
+
+    return target
+
+
+def load_active_generation(
+    processed_dir: Path,
+) -> tuple[
+    GenerationReference,
+    CorpusManifest,
+    ChunkIndex,
+    SemanticIndexData,
+    torch.Tensor,
+]:
+    """Load one active generation and validate its artifacts."""
+    serialized = (processed_dir / "current.json").read_text(
+        encoding="utf-8",
+    )
+    reference = GenerationReference.model_validate_json(serialized)
+
+    directory = (
+        processed_dir / "generations" / reference.generation_id
+    )
+
+    manifest = load_manifest(directory / "manifest.json")
+    index = load_index(directory)
+    semantic_data, vectors = load_semantic_index(
+        directory / "semantic_index.pt",
+    )
+
+    validate_generation(
+        manifest,
+        index,
+        semantic_data,
+        vectors,
+    )
+
+    return reference, manifest, index, semantic_data, vectors
