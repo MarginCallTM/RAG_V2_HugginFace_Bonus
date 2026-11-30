@@ -13,8 +13,13 @@ from src.semantic_incremental import (
     merge_segment_vectors,
     remap_reusable_segments,
     requires_semantic_rebuild,
+    update_semantic_index,
 )
-from src.semantic_index import SemanticIndexMetaData
+from src.semantic_index import (
+    SemanticIndexData,
+    SemanticIndexMetaData,
+    validate_embeddings,
+)
 
 
 def make_metadata(config: EmbeddingConfig) -> SemanticIndexMetaData:
@@ -304,3 +309,135 @@ def test_encode_new_segments_skips_encoding_when_all_reusable() -> None:
     assert tuple(embeddings.shape) == (0, 384)
     assert embeddings.dtype == torch.float32
     assert embeddings.device.type == "cpu"
+
+
+@pytest.fixture
+def previous_semantic_index() -> tuple[SemanticIndexData, torch.Tensor]:
+    """Provide a removable chunk and a retained two-segment chunk."""
+    chunks = [
+        Chunk(
+            file_path=name,
+            first_character_index=0,
+            last_character_index=5,
+            text="Hello",
+        )
+        for name in ("a.txt", "b.txt")
+    ]
+    segments = [
+        TokenSegment(
+            chunk_position=chunk,
+            segment_position=position,
+            input_ids=[101, token, 102],
+        )
+        for chunk, position, token in [(0, 0, 10), (1, 0, 20), (1, 1, 21)]
+    ]
+    data = SemanticIndexData(
+        metadata=SemanticIndexMetaData(
+            encoder_config=EmbeddingConfig(),
+            dimension=3,
+            chunk_count=2,
+            segment_count=3,
+        ),
+        chunks=chunks,
+        segments=segments,
+    )
+    return data, torch.eye(3, dtype=torch.float32)
+
+
+def test_update_semantic_index_reuses_only_unchanged_vectors(
+    previous_semantic_index: tuple[SemanticIndexData, torch.Tensor],
+) -> None:
+    """Drop one chunk, move another and encode only the added chunk."""
+    previous, previous_vectors = previous_semantic_index
+    original_data = previous.model_dump()
+    original_vectors = previous_vectors.clone()
+    added = Chunk(
+        file_path="c.txt", first_character_index=0,
+        last_character_index=5, text="World",
+    )
+    current = ChunkIndex(
+        max_chunk_size=2000, chunks=[previous.chunks[1], added],
+    )
+    local_segments = [TokenSegment(
+        chunk_position=0, segment_position=0, input_ids=[101, 30, 102],
+    )]
+    encoder = create_autospec(SemanticEncoder, instance=True)
+    encoder.config = EmbeddingConfig()
+    encoder.dimension = 3
+    encoder.segment_chunks.return_value = local_segments
+    encoder.encode_segments.return_value = torch.tensor([[-1., 0., 0.]])
+
+    data, vectors = update_semantic_index(
+        previous, previous_vectors, current, {1: 0}, encoder,
+    )
+
+    encoder.segment_chunks.assert_called_once_with([added])
+    encoder.encode_segments.assert_called_once_with(local_segments)
+    assert data.chunks == current.chunks
+    assert [(s.chunk_position, s.segment_position) for s in data.segments] == [
+        (0, 0), (0, 1), (1, 0),
+    ]
+    assert [s.input_ids[1] for s in data.segments] == [20, 21, 30]
+    assert data.metadata.chunk_count == 2
+    assert data.metadata.segment_count == 3
+    assert torch.equal(vectors, torch.tensor([
+        [0., 1., 0.], [0., 0., 1.], [-1., 0., 0.],
+    ]))
+    assert previous.model_dump() == original_data
+    assert torch.equal(previous_vectors, original_vectors)
+    validate_embeddings(data, vectors)
+
+
+def test_update_semantic_index_without_changes_skips_encoding(
+    previous_semantic_index: tuple[SemanticIndexData, torch.Tensor],
+) -> None:
+    """Reuse every vector even when the batch size changes."""
+    previous, previous_vectors = previous_semantic_index
+    current = ChunkIndex(max_chunk_size=2000, chunks=previous.chunks)
+    encoder = create_autospec(SemanticEncoder, instance=True)
+    encoder.config = EmbeddingConfig(batch_size=2)
+    encoder.dimension = 3
+
+    data, vectors = update_semantic_index(
+        previous, previous_vectors, current, {0: 0, 1: 1}, encoder,
+    )
+
+    encoder.segment_chunks.assert_not_called()
+    encoder.encode_segments.assert_not_called()
+    assert data.segments == previous.segments
+    assert data.metadata.encoder_config.batch_size == 2
+    assert torch.equal(vectors, previous_vectors)
+    validate_embeddings(data, vectors)
+
+
+@pytest.mark.parametrize("dimension", [3, 4])
+def test_update_semantic_index_incompatible_config_reencodes_all(
+    previous_semantic_index: tuple[SemanticIndexData, torch.Tensor],
+    dimension: int,
+) -> None:
+    """Ignore reusable mappings when the encoder recipe changes."""
+    previous, previous_vectors = previous_semantic_index
+    current = ChunkIndex(max_chunk_size=2000, chunks=previous.chunks)
+    local_segments = [TokenSegment(
+        chunk_position=position, segment_position=0,
+        input_ids=[101, 40 + position, 102],
+    ) for position in range(2)]
+    expected_vectors = -torch.eye(dimension, dtype=torch.float32)[:2]
+    encoder = create_autospec(SemanticEncoder, instance=True)
+    encoder.config = EmbeddingConfig(max_tokens=128)
+    encoder.dimension = dimension
+    encoder.segment_chunks.return_value = local_segments
+    encoder.encode_segments.return_value = expected_vectors
+
+    data, vectors = update_semantic_index(
+        previous, previous_vectors, current, {0: 0, 1: 1}, encoder,
+    )
+
+    encoder.segment_chunks.assert_called_once_with(current.chunks)
+    encoder.encode_segments.assert_called_once_with(local_segments)
+    assert data.segments == local_segments
+    assert data.metadata.dimension == dimension
+    assert data.metadata.encoder_config.max_tokens == 128
+    assert data.metadata.segment_count == 2
+    assert torch.equal(vectors, expected_vectors)
+    validate_embeddings(data, vectors)
