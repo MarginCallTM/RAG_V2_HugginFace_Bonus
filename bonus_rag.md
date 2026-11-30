@@ -1,5 +1,89 @@
 # Plan des bonus — RAG against the machine
 
+## Priorité active — bonus 4 (cache), 30 novembre 2026
+
+L'élève reporte les mesures du corpus complet sur Lenovo de 42, prévues
+le 1er décembre. Commencer maintenant le bonus cache par la théorie seulement,
+avant toute implémentation. Le bonus 3 reste à valider à l'échelle du corpus
+complet ; les succès sur petit corpus ne constituent pas un benchmark final.
+
+### Rappel obligatoire avant le rendu final — revenir au benchmark bonus 3
+
+- [ ] Sur Lenovo CPU, construire une génération du corpus complet dans un
+  dossier de sortie séparé, sans remplacer les anciens index de référence.
+- [ ] Mesurer durée totale, maximum de mémoire résidente et taille sur disque.
+- [ ] Relancer sans changement et vérifier l'absence d'encodage des segments.
+- [ ] Tester une modification contrôlée d'un seul fichier, conserver puis
+  restaurer son contenu original ; vérifier les données réutilisées et les
+  recherches BM25/sémantique/hybride après mise à jour.
+- [ ] Comparer avec une reconstruction complète forcée, contrôler la
+  cohérence des résultats et enregistrer commandes, machine et mesures ici.
+- [ ] Rejouer les contrôles mandatory/bonus et les tests finaux avant rendu.
+
+Commande de départ communiquée, pas encore exécutée sur le corpus complet :
+
+```bash
+/usr/bin/time -l uv run python -m src index_incremental \
+  --raw_dir data/raw/vllm-0.10.1 \
+  --processed_dir data/output/experiments/incremental/full_benchmark \
+  --batch_size 32 \
+  --force_rebuild=True
+```
+
+Cette syntaxe `time -l` est celle de macOS. Sur Ubuntu utiliser
+`/usr/bin/time -v` si GNU time est disponible, et vérifier le chemin du corpus.
+Ne pas copier `.venv` du Mac : recréer l'environnement sur Lenovo.
+
+La reconstruction forcée CLI a été réellement exécutée par l'élève sur le
+petit corpus : 3 fichiers, 2 batches, nouvelle génération active,
+1,49 s. Les ajouts/suppressions/modifications et la relance sans encodage ont
+également été observés. Aucun benchmark complet n'a été lancé par l'assistant.
+
+Bonus 4 : distinguer cache des structures d'index (démarrage) et cache des
+résultats de recherche (questions répétées). Expliquer hit/miss, clés liées à
+génération/configuration, invalidation et éviction bornée. Les générations
+publiées sont des artefacts de référence ; les caches sont dérivés et
+reconstructibles. Ne pas assimiler les seules sauvegardes `.json`/`.pt` à
+une implémentation complète du bonus cache. Bonus 5 API reste à réaliser.
+
+## Point de reprise actualisé — 30 novembre 2026
+
+Cette section prévaut sur les prochaines étapes historiques ci-dessous.
+Le bonus 3 dispose désormais du parcours première construction/mise à jour,
+de la publication par générations et de la commande `index_incremental`.
+Les générations regroupent manifeste, chunks et index sémantique ; seule
+une génération validée est activée via le remplacement de `current.json`.
+
+`load_retriever()` charge désormais BM25, sémantique et hybride à partir
+de la génération active, en conservant les chemins historiques si aucune
+référence active n'existe. Une référence corrompue ne déclenche pas de repli.
+Un chemin sémantique externe incompatible est refusé en mode génération.
+`answer` utilise aussi ce chargeur pour sa recherche BM25 ; `answer_dataset`
+continue de consommer des résultats de recherche fournis en entrée.
+
+Derniers contrôles ciblés : 164 tests réussis pour incrémental, générations,
+CLI incrémentale, chargement des recherches, réponses et fusion hybride.
+Suite complète exécutée après intégration : 420 tests réussis en 59,96 s ;
+flake8 et mypy complets réussis sur 99 fichiers.
+L'expérience MiniLM CPU sur deux fichiers avait confirmé l'équivalence avec
+une reconstruction complète et la conservation exacte des vecteurs réutilisés.
+
+L'option `index_incremental --force_rebuild=True` est ajoutée : elle utilise
+`rebuild_generation()` pour tout reconstruire sans modifier l'ancienne référence
+avant succès. Tests de routage, réencodage complet et échecs encodage/sauvegarde
+réussis ; 142 tests ciblés et lint complet réussis après cet ajout.
+L'élève a exécuté le parcours CLI MiniLM CPU sur petit corpus : construction,
+recherches initiales BM25/sémantique/hybride, relance sans encodage, modification
+du port puis ajout/suppression ; manifeste et chunks actifs vérifiés. Résultats
+TLS non transmis. Reconstruction forcée réelle et mesures complètes à exécuter
+par l'élève ; ne pas lancer ces commandes à sa place.
+
+Prochain travail : vérifier la reconstruction forcée sur petit corpus,
+mesures CPU sur corpus complet et contrôle final Lenovo. Les loaders
+revalident actuellement les générations et peuvent relire le fichier sémantique ;
+ne pas présenter cela comme un démarrage optimisé. Le modèle reste chargé par
+`index_incremental` même sans changement. Bonus 4 et 5 restent à réaliser.
+
 ## Reprise active — bonus 3, 25 novembre 2026
 
 **Dernière décision de l'élève : poursuivre le projet et les cinq bonus, sans

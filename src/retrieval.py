@@ -19,7 +19,38 @@ def load_retriever(
         processed_dir: Path,
         semantic_index_path: Path,
 ) -> SearchRetriever:
-    """Load the requested retriever without building a new index"""
+    """Load a retriever from the active generation or legacy index paths.
+
+    An active generation supplies both index paths. A conflicting explicit
+    semantic path is rejected rather than mixing generations.
+    """
+    if method not in ("bm25", "semantic", "hybrid"):
+        raise ValueError("Method must be bm25 or semantic or hybrid")
+
+    if (processed_dir / "current.json").exists():
+        from src.generations import load_active_generation
+
+        reference, _, _, _, _ = load_active_generation(processed_dir)
+        directory = processed_dir / "generations" / reference.generation_id
+        active_semantic_path = directory / "semantic_index.pt"
+
+        if method != "bm25":
+            allowed_paths = (
+                Path("data/processed/semantic_index.pt"),
+                processed_dir / "semantic_index.pt",
+                active_semantic_path,
+            )
+            if semantic_index_path.resolve() not in {
+                path.resolve() for path in allowed_paths
+            }:
+                raise ValueError(
+                    "An active generation cannot use an external semantic "
+                    "index; use its semantic_index.pt or the default path"
+                )
+
+        processed_dir = directory
+        semantic_index_path = active_semantic_path
+
     if method == "bm25":
         from src.indexer import load_index
         from src.retriever import Retriever

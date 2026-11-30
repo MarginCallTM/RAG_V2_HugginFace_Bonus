@@ -1,5 +1,24 @@
 # Roadmap — RAG Against the Machine
 
+## Priorité active — bonus 4, 30 novembre 2026
+
+Cette section prévaut sur les points de reprise historiques ci-dessous.
+Le bonus 3 est intégré : générations, mises à jour sémantiques sélectives,
+CLI `index_incremental`, reconstruction forcée et recherches sur génération
+active. Le parcours CLI MiniLM CPU a été observé sur petit corpus.
+
+**Rappel avant rendu final : revenir aux mesures bonus 3 sur corpus complet
+sur Lenovo CPU.** L'élève prévoit cette étape à l'école le 1er décembre :
+construction complète, relance inchangée, modification contrôlée d'un fichier
+et reconstruction forcée ; consigner temps, mémoire, disque et cohérence des
+recherches. Le corpus complet n'a pas encore été testé avec ce parcours.
+Checklist et commande adaptée macOS/Ubuntu en tête de `bonus_rag.md`.
+
+Étape actuelle : explication théorique du bonus 4 avant code. Prévoir cache
+des structures d'index et des résultats de recherche, validité liée à la
+génération/configuration, limites de taille et mesures. L'API (bonus 5) suit.
+Conserver le tutorat progressif ; l'élève exécute les expériences CLI.
+
 ## Priorité actuelle — reprise du bonus 3, 25 novembre 2026
 
 **Décision actualisée de l'élève : poursuivre RAG et l'ensemble des cinq bonus,

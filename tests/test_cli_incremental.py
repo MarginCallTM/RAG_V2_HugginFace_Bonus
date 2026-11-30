@@ -69,6 +69,7 @@ def test_incremental_cli_selects_initial_or_update_service(
         ("max_chunk_size", 0), ("max_chunk_size", 2001),
         ("batch_size", 1.5), ("batch_size", False), ("batch_size", 0),
         ("max_tokens", "256"), ("max_tokens", 2), ("max_tokens", 257),
+        ("force_rebuild", "False"), ("force_rebuild", 1),
     ],
 )
 def test_incremental_cli_rejects_invalid_options_before_model_load(
@@ -118,3 +119,33 @@ def test_incremental_cli_wraps_service_errors(
             RagCli().index_incremental(processed_dir=str(tmp_path))
 
     assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_force_rebuild_cli_uses_full_builder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], existing: bool,
+) -> None:
+    """Force rebuilding with no reference or with a damaged reference."""
+    if existing:
+        (tmp_path / "current.json").write_text("{", encoding="utf-8")
+    reference = GenerationReference(generation_id="b" * 32)
+    with (
+        patch("src.embeddings.SemanticEncoder") as encoder,
+        patch("src.indexing_service.create_initial_generation") as initial,
+        patch("src.indexing_service.update_active_generation") as update,
+        patch(
+            "src.indexing_service.rebuild_generation", return_value=reference,
+        ) as rebuild,
+    ):
+        RagCli().index_incremental(
+            raw_dir="raw", processed_dir=str(tmp_path),
+            max_chunk_size=500, force_rebuild=True,
+        )
+
+    rebuild.assert_called_once_with(
+        raw_dir=Path("raw"), project_root=Path.cwd(), processed_dir=tmp_path,
+        encoder=encoder.return_value, max_chunk_size=500,
+    )
+    initial.assert_not_called()
+    update.assert_not_called()
+    assert "Forcing a full reconstruction" in capsys.readouterr().out

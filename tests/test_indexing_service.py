@@ -17,6 +17,7 @@ from src.generations import (
 from src.indexer import build_index
 from src.indexing_service import (
     create_initial_generation,
+    rebuild_generation,
     update_active_generation,
 )
 from src.manifest import build_manifest
@@ -300,3 +301,54 @@ def test_service_chunk_size_change_reencodes_all_chunks(
     encoder.segment_chunks.assert_called_once_with(index.chunks)
     assert data.segments == segment_chunks(index.chunks)
     assert torch.equal(vectors, encode_segments(data.segments))
+
+
+def test_forced_rebuild_reencodes_unchanged_corpus(
+    active_corpus: tuple[
+        Path, Path, Path, GenerationReference, SemanticIndexData, torch.Tensor,
+    ],
+) -> None:
+    """Re-encode every chunk and keep the previous generation on disk."""
+    root, raw, processed, old_reference, old_data, old_vectors = active_corpus
+    encoder = fake_encoder()
+
+    reference = rebuild_generation(raw, root, processed, encoder)
+
+    encoder.segment_chunks.assert_called_once_with(old_data.chunks)
+    encoder.encode_segments.assert_called_once_with(old_data.segments)
+    active, _, _, data, vectors = load_active_generation(processed)
+    assert active == reference
+    assert reference != old_reference
+    assert data == old_data
+    assert torch.equal(vectors, old_vectors)
+    assert (processed / "generations" / old_reference.generation_id).is_dir()
+
+
+@pytest.mark.parametrize("stage", ["encoding", "saving"])
+def test_forced_rebuild_failure_preserves_active_generation(
+    active_corpus: tuple[
+        Path, Path, Path, GenerationReference, SemanticIndexData, torch.Tensor,
+    ],
+    stage: str,
+) -> None:
+    """Keep the previous published state when full reconstruction fails."""
+    root, raw, processed, old_reference, old_data, old_vectors = active_corpus
+    original_reference = (processed / "current.json").read_bytes()
+    encoder = fake_encoder()
+    if stage == "encoding":
+        encoder.encode_segments.side_effect = RuntimeError("Encoding failed")
+        with pytest.raises(RuntimeError, match="Encoding failed"):
+            rebuild_generation(raw, root, processed, encoder)
+    else:
+        with patch(
+            "src.generations.save_semantic_index",
+            side_effect=OSError("Disk full"),
+        ):
+            with pytest.raises(OSError, match="Disk full"):
+                rebuild_generation(raw, root, processed, encoder)
+
+    assert (processed / "current.json").read_bytes() == original_reference
+    active, _, _, data, vectors = load_active_generation(processed)
+    assert active == old_reference
+    assert data == old_data
+    assert torch.equal(vectors, old_vectors)

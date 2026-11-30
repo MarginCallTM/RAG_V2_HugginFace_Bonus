@@ -33,6 +33,19 @@ def create_initial_generation(
     if (processed_dir / "current.json").exists():
         raise ValueError("An active generation reference already exists")
 
+    return rebuild_generation(
+        raw_dir, project_root, processed_dir, encoder, max_chunk_size,
+    )
+
+
+def rebuild_generation(
+    raw_dir: Path,
+    project_root: Path,
+    processed_dir: Path,
+    encoder: SemanticEncoder,
+    max_chunk_size: int = 2000,
+) -> GenerationReference:
+    """Rebuild all data and publish it only after successful preparation."""
     manifest = build_manifest(
         raw_dir,
         project_root,

@@ -19,7 +19,6 @@ from src.datasets import (
     search_questions,
     answer_questions,
 )
-from src.retriever import Retriever
 from src.retrieval import load_retriever
 from src.evaluation import evaluate_recall
 from src.prompting import build_budgeted_prompt
@@ -128,8 +127,9 @@ class RagCli:
         max_chunk_size: int = 2000,
         batch_size: int = 32,
         max_tokens: int = 256,
+        force_rebuild: bool = False,
     ) -> None:
-        """Build or udpate a complete CPU index generation"""
+        """Build or update a CPU generation with an optional full rebuild."""
         integer_options = {
             "max_chunk_size": max_chunk_size,
             "batch_size": batch_size,
@@ -140,6 +140,9 @@ class RagCli:
             if type(value) is not int:
                 raise CliError(f"{name} must be an integer")
 
+        if type(force_rebuild) is not bool:
+            raise CliError("force_rebuild must be a boolean")
+
         if not 1 <= max_chunk_size <= 2000:
             raise CliError("max_chunk_size must be between 1 and 2000")
 
@@ -149,6 +152,7 @@ class RagCli:
             from src.embeddings import EmbeddingConfig, SemanticEncoder
             from src.indexing_service import (
                 create_initial_generation,
+                rebuild_generation,
                 update_active_generation,
             )
 
@@ -163,7 +167,16 @@ class RagCli:
             print("Loading MiniLM on CPU...", flush=True)
             encoder = SemanticEncoder(config)
 
-            if has_active_reference:
+            if force_rebuild:
+                print("Forcing a full reconstruction...", flush=True)
+                reference = rebuild_generation(
+                    raw_dir=source,
+                    project_root=Path.cwd(),
+                    processed_dir=directory,
+                    encoder=encoder,
+                    max_chunk_size=max_chunk_size,
+                )
+            elif has_active_reference:
                 print("Updating the active generation...", flush=True)
                 reference, changes = update_active_generation(
                     raw_dir=source,
@@ -434,8 +447,11 @@ class RagCli:
 
             question = UnansweredQuestion(question=str(query))
 
-            index = load_index(Path(str(processed_dir)))
-            retriever = Retriever(index)
+            retriever = load_retriever(
+                method="bm25",
+                processed_dir=Path(str(processed_dir)),
+                semantic_index_path=Path("data/processed/semantic_index.pt"),
+            )
             hits = retriever.search(question.question, k=k)
             chunks = [hit.chunk for hit in hits]
 
