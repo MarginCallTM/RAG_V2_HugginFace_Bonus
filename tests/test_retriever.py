@@ -1,7 +1,10 @@
 """Tests for lexical retrieval on a controlled corpus."""
 
+from unittest.mock import patch
+
 import pytest
 
+from src.index_cache import LexicalCacheMetadata, extract_lexical_cache
 from src.models import Chunk, ChunkIndex
 from src.retriever import Retriever
 
@@ -113,3 +116,55 @@ def test_retriever_rejects_index_without_searchable_terms() -> None:
 
     with pytest.raises(ValueError, match="no searchable terms"):
         Retriever(index)
+
+
+def test_from_cache_skips_corpus_preparation(retriever: Retriever) -> None:
+    """Restore without tokenizing chunks or invoking either constructor."""
+    index = ChunkIndex(max_chunk_size=2000, chunks=retriever.chunks)
+    cache = extract_lexical_cache(retriever.bm25, "a" * 32)
+    with (
+        patch("src.retriever.tokenize", side_effect=AssertionError),
+        patch.object(Retriever, "__init__", side_effect=AssertionError),
+        patch("src.index_cache.BM25Okapi.__init__",
+              side_effect=AssertionError),
+    ):
+        restored = Retriever.from_cache(index, cache, cache.metadata)
+
+    for query in ("adapter", "load python", "unknown", "", "?!"):
+        assert restored.search(query) == retriever.search(query)
+
+
+def test_cached_search_still_tokenizes_query(retriever: Retriever) -> None:
+    """Caching corpus statistics does not remove query preprocessing."""
+    index = ChunkIndex(max_chunk_size=2000, chunks=retriever.chunks)
+    cache = extract_lexical_cache(retriever.bm25, "a" * 32)
+    restored = Retriever.from_cache(index, cache, cache.metadata)
+    with patch("src.retriever.tokenize", return_value=["adapter"]) as mock:
+        results = restored.search("adapter")
+    mock.assert_called_once_with("adapter")
+    assert results == retriever.search("adapter")
+
+
+def test_from_cache_rejects_empty_index(retriever: Retriever) -> None:
+    """Reject empty chunks even when the cache itself is valid."""
+    cache = extract_lexical_cache(retriever.bm25, "a" * 32)
+    index = ChunkIndex(max_chunk_size=2000, chunks=[])
+    with pytest.raises(ValueError, match="empty index"):
+        Retriever.from_cache(index, cache, cache.metadata)
+
+
+def test_from_cache_rejects_chunk_count_mismatch(retriever: Retriever) -> None:
+    """Keep BM25 score positions aligned with the supplied chunk list."""
+    cache = extract_lexical_cache(retriever.bm25, "a" * 32)
+    index = ChunkIndex(max_chunk_size=2000, chunks=retriever.chunks[:-1])
+    with pytest.raises(ValueError, match="chunk count"):
+        Retriever.from_cache(index, cache, cache.metadata)
+
+
+def test_from_cache_rejects_other_generation(retriever: Retriever) -> None:
+    """Reject stale statistics even when the number of chunks matches."""
+    cache = extract_lexical_cache(retriever.bm25, "a" * 32)
+    index = ChunkIndex(max_chunk_size=2000, chunks=retriever.chunks)
+    expected = LexicalCacheMetadata(generation_id="b" * 32)
+    with pytest.raises(ValueError, match="incompatible"):
+        Retriever.from_cache(index, cache, expected)

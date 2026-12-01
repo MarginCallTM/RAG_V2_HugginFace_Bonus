@@ -27,10 +27,13 @@ def load_retriever(
     if method not in ("bm25", "semantic", "hybrid"):
         raise ValueError("Method must be bm25 or semantic or hybrid")
 
+    generation_id: str | None = None
+    cache_dir = processed_dir / "cache" / "bm25"
     if (processed_dir / "current.json").exists():
         from src.generations import load_active_generation
 
         reference, _, _, _, _ = load_active_generation(processed_dir)
+        generation_id = reference.generation_id
         directory = processed_dir / "generations" / reference.generation_id
         active_semantic_path = directory / "semantic_index.pt"
 
@@ -55,7 +58,18 @@ def load_retriever(
         from src.indexer import load_index
         from src.retriever import Retriever
 
-        return Retriever(load_index(processed_dir))
+        index = load_index(processed_dir)
+
+        if generation_id is None:
+            return Retriever(index)
+
+        from src.lexical_cache_service import load_cached_retriever
+
+        return load_cached_retriever(
+            index,
+            generation_id,
+            cache_dir / f"{generation_id}.json",
+        )
 
     if method == "semantic":
         from src.semantic_retriever import SemanticRetriever
@@ -77,8 +91,18 @@ def load_retriever(
                 "and semantic corpus chunks"
             )
 
+        if generation_id is None:
+            lexical = Retriever(index)
+        else:
+            from src.lexical_cache_service import load_cached_retriever
+
+            lexical = load_cached_retriever(
+                index,
+                generation_id,
+                cache_dir / f"{generation_id}.json",
+            )
         return HybridRetriever(
-            lexical=Retriever(index),
+            lexical=lexical,
             semantic=semantic,
             candidate_k=20,
             rank_constant=0,

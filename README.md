@@ -13,9 +13,6 @@ The pipeline preserves source paths and character ranges, validates exchanged
 data with Pydantic, and exposes its commands through Python Fire. Retrieval
 quality is measured independently from answer quality.
 
-Optional CPU semantic and hybrid retrievers are also available alongside BM25. BM25
-remains the default method and the validated mandatory retrieval baseline.
-
 ## Instructions
 
 ### Requirements and installation
@@ -33,8 +30,10 @@ uv sync
 make install
 ```
 
-The lockfile records dependency versions. The current configuration installs
-PyTorch from its CUDA 13.0 wheel index. Generation selects CUDA automatically
+The lockfile records dependency versions. On Linux and Windows, the current
+configuration installs PyTorch from its CUDA 13.0 wheel index; macOS uses the
+default package index.
+Generation selects CUDA automatically
 when PyTorch reports it available, otherwise CPU. GPU generation was tested on
 an NVIDIA GeForce RTX 4050 Laptop GPU with 6 GB of VRAM. A working NVIDIA driver
 is required for CUDA execution; CPU generation is slower.
@@ -208,12 +207,6 @@ Question(s) → identifier-aware tokenization → BM25 → ranked source locatio
 | `src/indexer.py` | Build, validate, save and load the chunk index. |
 | `src/tokenizer.py` | Extract lexical terms and identifier components. |
 | `src/retriever.py` | Build BM25 statistics and rank passages. |
-| `src/embeddings.py` | Segment chunks by tokens and encode them with MiniLM on CPU. |
-| `src/semantic_index.py` | Build, validate, save and load semantic index data and vectors. |
-| `src/semantic_retriever.py` | Rank original chunks by their best segment similarity. |
-| `src/retrieval.py` | Define the shared search Protocol and select BM25, semantic or hybrid retrieval. |
-| `src/fusion.py` | Fuse rankings using weighted Reciprocal Rank Fusion. |
-| `src/hybrid_retriever.py` | Retrieve lexical and semantic candidates, then return fused sources. |
 | `src/prompting.py` | Construct sourced messages and select a prefix within the token budget. |
 | `src/generator.py` | Load Qwen, select a device and generate answer text. |
 | `src/datasets.py` | Orchestrate dataset search and answer generation. |
@@ -254,141 +247,9 @@ normalization. It is a local lexical baseline with no embedding-model cost.
 Tokenization lowercases whole terms while also retaining components of
 `snake_case` and `CamelCase` identifiers. Query terms are deduplicated. Results
 are ranked by score, and only strictly positive scores are returned, so a
-question may receive fewer than `k` sources. BM25 statistics are rebuilt when
-a retriever is constructed and reused across questions within a batch.
-The persisted index currently stores chunks rather than serialized BM25
-statistics.
-
-### Optional CPU semantic retrieval
-
-The semantic retriever uses `sentence-transformers/all-MiniLM-L6-v2`, pinned
-to revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. It uses the existing
-Transformers/PyTorch dependencies, without Sentence Transformers or FAISS.
-The first use downloads model files if they are not already cached.
-
-Each original chunk is segmented into token windows of at most 256 tokens,
-including special tokens, without overlap. This avoids dropping the end of
-chunks that exceed the encoder's selected token budget. MiniLM runs on CPU
-in float32. Masked mean pooling and L2 normalization produce one 384-dimensional
-vector per segment. Query vectors use the same encoder and preprocessing;
-questions exceeding the configured token budget are rejected rather than
-silently truncated.
-
-Search computes exact dot products, equivalent to cosine similarities for
-normalized vectors. Each chunk receives the maximum score of its segments,
-so it appears only once in the results. The returned source is the original
-chunk, with its exact path and character range. Ties use original chunk order.
-There is no positive-score filter in the semantic method: negative similarities
-can be returned among the best available results, unlike the BM25 policy.
-
-Build the semantic index after the mandatory `index` command:
-
-```bash
-uv run python -m src index_semantic \
-  --processed_dir data/processed \
-  --output_path data/processed/semantic_index.pt \
-  --batch_size 32
-```
-
-`--max_tokens` defaults to 256, and `--batch_size` controls the number of
-segments encoded together. Semantic indexing is an additional operation; it
-does not overwrite `chunks.json`. Index data, encoder settings and vectors
-are saved together and validated on loading. Rebuild the semantic index after
-changing the corpus or chunk configuration; automatic incremental updates are
-not implemented.
-
-Search an individual question:
-
-```bash
-uv run python -m src search \
-  "Which environment variable sets the maximum allowed wheel size?" \
-  --method semantic \
-  --semantic_index_path data/processed/semantic_index.pt \
-  --output_path data/output/experiments/semantic/single_query.json \
-  --k 5
-```
-
-Search a full dataset:
-
-```bash
-uv run python -m src search_dataset \
-  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
-  --method semantic \
-  --semantic_index_path data/processed/semantic_index.pt \
-  --save_directory data/output/experiments/semantic/full/UnansweredQuestions \
-  --k 5
-```
-
-Replace `dataset_docs_public.json` with `dataset_code_public.json` for code
-questions. Both search commands default to `--method bm25` when omitted.
-The selected retriever is reused across questions in a batch. Semantic search
-produces the same `StudentSearchResults` JSON contract as BM25; `answer_dataset`
-can consume this file without changing its interface. Single-query `answer`
-currently still retrieves with BM25. Full semantic answer generation has not
-yet been evaluated.
-
-Evaluate the semantic documentation results separately:
-
-```bash
-./moulinette evaluate_student_search_results \
-  data/output/experiments/semantic/full/UnansweredQuestions/dataset_docs_public.json \
-  data/datasets/AnsweredQuestions/dataset_docs_public.json \
-  --k 5 --max_context_length 2000 --threshold 0.80
-```
-
-For code, replace both dataset filenames and use `--threshold 0.50`.
-
-### Optional CPU hybrid retrieval
-
-Hybrid retrieval combines BM25 and MiniLM rankings with weighted Reciprocal
-Rank Fusion (RRF), rather than adding their original, differently scaled scores:
-
-```text
-RRF(source) = lexical_weight / (C + lexical_rank)
-            + semantic_weight / (C + semantic_rank)
-```
-
-Ranks start at one. A method contributes zero when the source is absent from
-its ranking. Sources are identified by file path and both character bounds;
-duplicates within one method count once, at their first position. Ties use
-source path and bounds for deterministic ordering.
-
-The selected configuration in `src/retrieval.py` is:
-
-- `candidate_k=20` per method, expanded to at least the requested final k;
-- `rank_constant=0`;
-- `lexical_weight=0.65`, `semantic_weight=0.35`.
-
-The loader checks that lexical and semantic indexes contain the same original
-chunks before combining them. The two retrievers are loaded once and reused
-within a batch. Both run on CPU. These tuning settings are currently configured
-in Python, not exposed as CLI flags. BM25 remains the CLI default.
-
-With both indexes already built:
-
-```bash
-uv run python -m src search_dataset \
-  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
-  --method hybrid \
-  --semantic_index_path data/processed/semantic_index.pt \
-  --save_directory data/output/experiments/hybrid/weighted_65_35/UnansweredQuestions \
-  --k 5
-
-./moulinette evaluate_student_search_results \
-  data/output/experiments/hybrid/weighted_65_35/UnansweredQuestions/dataset_docs_public.json \
-  data/datasets/AnsweredQuestions/dataset_docs_public.json \
-  --k 5 --max_context_length 2000 --threshold 0.80
-```
-
-For code questions, replace the dataset filename in both commands and use
-`--threshold 0.50`. Always evaluate the directory written by the current run;
-an older output file does not reflect new fusion settings.
-
-Single-query `search` also accepts `--method hybrid`. Saved hybrid source
-results use the existing JSON contract and can be passed to `answer_dataset`;
-use `--device cpu` for a CPU-only generation demonstration. Generation with
-hybrid sources remains to be checked; retrieval scores below do not establish
-answer correctness.
+question may receive fewer than `k` sources. In the mandatory direct-index
+workflow, BM25 statistics are built when the retriever is loaded and reused
+across questions within a batch.
 
 ## Prompting and generation: design decisions
 
@@ -449,7 +310,369 @@ construction, retrieval and JSON output; it excludes Qwen generation.
 These are single-run development measurements, not hardware-independent
 guarantees. The subject specifies no numerical answer-generation time limit.
 
-### Semantic retrieval measurements
+### Answer quality and limitations
+
+Manual inspection matched five code questions by `question_id` against the
+reference answers and inspected the supplied passages. It revealed both
+retrieval and generation limitations:
+
+- Missing precise evidence can lead to an incorrect generalization or a useful
+  abstention instead of the requested answer.
+- Qwen can identify the correct configuration flag but invert its conditional
+  behavior even when the relevant code is present.
+- A correct value may be justified with a passage from the wrong function.
+- An otherwise correct answer may omit details shown in the evidence.
+
+This small consecutive sample is diagnostic, not an answer-accuracy estimate.
+Exact text equality with the reference is not an appropriate correctness
+metric: equivalent wording is acceptable, while a changed condition or API
+name can make a similar-looking answer wrong. Retrieval recall, factual
+correctness and grounding must be checked separately. Qwen's small size and
+the 256-token output cap also limit reasoning and completeness.
+
+## Challenges faced
+
+- **Matching natural language to code identifiers:** retaining both complete
+  identifiers and their components improves lexical matching without discarding
+  exact API names.
+- **Preserving source provenance:** keeping exact paths and character ranges
+  makes retrieved evidence traceable and compatible with the reference grader.
+- **Separating characters from tokens:** chunk limits are enforced in characters,
+  while the complete model prompt is measured with Qwen's tokenizer.
+- **Moving generation to GPU:** both model weights and input tensors must use
+  the same device; moving only the inputs caused a device mismatch during
+  development. Explicit placement and device-dependent dtype resolved it.
+- **Checking answers beyond successful execution:** manual inspection exposed
+  incorrect reasoning and weak citations that the retrieval moulinette does
+  not evaluate.
+
+## Bonus instructions
+
+Optional CPU semantic and hybrid retrievers are also available alongside BM25. BM25
+remains the default method and the validated mandatory retrieval baseline.
+
+Run commands from the repository root after installing dependencies and
+extracting the supplied corpus as described above. All bonus retrieval and
+embedding operations run on CPU. MiniLM may download its weights on first use.
+The paths below keep bonus artifacts separate from the mandatory index.
+
+| Bonus | Current status |
+| --- | --- |
+| 1. Semantic embeddings | Implemented. |
+| 2. Hybrid retrieval | Implemented. |
+| 3. Incremental indexing | Implemented; final full-corpus measurements on Ubuntu pending. |
+| 4. Caching | BM25 index cache implemented; query-result cache and timing measurements pending. |
+| 5. Local HTTP API | Not implemented yet. |
+
+### Bonus architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `src/embeddings.py` | Segment chunks by tokens and encode them with MiniLM on CPU. |
+| `src/semantic_index.py` | Build, validate, save and load semantic index data and vectors. |
+| `src/semantic_retriever.py` | Rank original chunks by their best segment similarity. |
+| `src/retrieval.py` | Define the shared search Protocol and select BM25, semantic or hybrid retrieval. |
+| `src/fusion.py` | Fuse rankings using weighted Reciprocal Rank Fusion. |
+| `src/hybrid_retriever.py` | Retrieve lexical and semantic candidates, then return fused sources. |
+
+### Bonus 1: semantic embeddings
+
+Build the chunk index, then encode its segments with MiniLM:
+
+```bash
+uv run python -m src index \
+  --raw_dir data/raw/vllm-0.10.1 \
+  --processed_dir data/output/bonus/processed \
+  --max_chunk_size 2000
+
+uv run python -m src index_semantic \
+  --processed_dir data/output/bonus/processed \
+  --output_path data/output/bonus/processed/semantic_index.pt \
+  --batch_size 32
+```
+
+Search one question using cosine similarity:
+
+```bash
+uv run python -m src search \
+  "Which environment variable sets the maximum allowed wheel size?" \
+  --method semantic \
+  --processed_dir data/output/bonus/processed \
+  --semantic_index_path data/output/bonus/processed/semantic_index.pt \
+  --output_path data/output/bonus/results/semantic.json \
+  --k 5
+```
+
+Expected: ranked original source paths and character ranges with cosine scores.
+Vectors are saved in `semantic_index.pt`; subsequent searches encode only the
+question, without re-encoding the corpus. MiniLM is still loaded per CLI process.
+
+#### Semantic implementation and additional commands
+
+The semantic retriever uses `sentence-transformers/all-MiniLM-L6-v2`, pinned
+to revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`. It uses the existing
+Transformers/PyTorch dependencies, without Sentence Transformers or FAISS.
+The first use downloads model files if they are not already cached.
+
+Each original chunk is segmented into token windows of at most 256 tokens,
+including special tokens, without overlap. This avoids dropping the end of
+chunks that exceed the encoder's selected token budget. MiniLM runs on CPU
+in float32. Masked mean pooling and L2 normalization produce one 384-dimensional
+vector per segment. Query vectors use the same encoder and preprocessing;
+questions exceeding the configured token budget are rejected rather than
+silently truncated.
+
+Search computes exact dot products, equivalent to cosine similarities for
+normalized vectors. Each chunk receives the maximum score of its segments,
+so it appears only once in the results. The returned source is the original
+chunk, with its exact path and character range. Ties use original chunk order.
+There is no positive-score filter in the semantic method: negative similarities
+can be returned among the best available results, unlike the BM25 policy.
+
+Build the semantic index after the mandatory `index` command:
+
+```bash
+uv run python -m src index_semantic \
+  --processed_dir data/processed \
+  --output_path data/processed/semantic_index.pt \
+  --batch_size 32
+```
+
+`--max_tokens` defaults to 256, and `--batch_size` controls the number of
+segments encoded together. Semantic indexing is an additional operation; it
+does not overwrite `chunks.json`. Index data, encoder settings and vectors
+are saved together and validated on loading. Rebuild the semantic index after
+changing the corpus or chunk configuration when using this legacy workflow.
+For generation-based incremental updates, use `index_incremental` as shown
+in the incremental indexing section below.
+
+Search an individual question:
+
+```bash
+uv run python -m src search \
+  "Which environment variable sets the maximum allowed wheel size?" \
+  --method semantic \
+  --semantic_index_path data/processed/semantic_index.pt \
+  --output_path data/output/experiments/semantic/single_query.json \
+  --k 5
+```
+
+Search a full dataset:
+
+```bash
+uv run python -m src search_dataset \
+  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
+  --method semantic \
+  --semantic_index_path data/processed/semantic_index.pt \
+  --save_directory data/output/experiments/semantic/full/UnansweredQuestions \
+  --k 5
+```
+
+Replace `dataset_docs_public.json` with `dataset_code_public.json` for code
+questions. Both search commands default to `--method bm25` when omitted.
+The selected retriever is reused across questions in a batch. Semantic search
+produces the same `StudentSearchResults` JSON contract as BM25; `answer_dataset`
+can consume this file without changing its interface. Single-query `answer`
+currently still retrieves with BM25. Full semantic answer generation has not
+yet been evaluated.
+
+Evaluate the semantic documentation results separately:
+
+```bash
+./moulinette evaluate_student_search_results \
+  data/output/experiments/semantic/full/UnansweredQuestions/dataset_docs_public.json \
+  data/datasets/AnsweredQuestions/dataset_docs_public.json \
+  --k 5 --max_context_length 2000 --threshold 0.80
+```
+
+For code, replace both dataset filenames and use `--threshold 0.50`.
+
+### Bonus 2: hybrid retrieval
+
+Use the same indexes to combine BM25 and semantic rankings:
+
+```bash
+uv run python -m src search \
+  "Which environment variable sets the maximum allowed wheel size?" \
+  --method hybrid \
+  --processed_dir data/output/bonus/processed \
+  --semantic_index_path data/output/bonus/processed/semantic_index.pt \
+  --output_path data/output/bonus/results/hybrid.json \
+  --k 5
+```
+
+Expected: a single ranking produced by weighted Reciprocal Rank Fusion.
+Hybrid scores are fusion scores, not cosine similarities. Compare source
+rankings with semantic search; one question does not establish a recall gain.
+
+For dataset evaluation, save bonus results separately:
+
+```bash
+uv run python -m src search_dataset \
+  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
+  --method hybrid \
+  --processed_dir data/output/bonus/processed \
+  --semantic_index_path data/output/bonus/processed/semantic_index.pt \
+  --save_directory data/output/bonus/hybrid/UnansweredQuestions \
+  --k 5
+
+./moulinette evaluate_student_search_results \
+  data/output/bonus/hybrid/UnansweredQuestions/dataset_docs_public.json \
+  data/datasets/AnsweredQuestions/dataset_docs_public.json \
+  --k 5 --max_context_length 2000 --threshold 0.80
+```
+
+For semantic evaluation, use `--method semantic`, save to a separate directory
+and pass that output to the evaluator. For code questions, replace both dataset
+filenames with `dataset_code_public.json` and use `--threshold 0.50`.
+The supplied Ubuntu moulinette must first be installed as described above.
+
+#### Hybrid implementation and additional commands
+
+Hybrid retrieval combines BM25 and MiniLM rankings with weighted Reciprocal
+Rank Fusion (RRF), rather than adding their original, differently scaled scores:
+
+```text
+RRF(source) = lexical_weight / (C + lexical_rank)
+            + semantic_weight / (C + semantic_rank)
+```
+
+Ranks start at one. A method contributes zero when the source is absent from
+its ranking. Sources are identified by file path and both character bounds;
+duplicates within one method count once, at their first position. Ties use
+source path and bounds for deterministic ordering.
+
+The selected configuration in `src/retrieval.py` is:
+
+- `candidate_k=20` per method, expanded to at least the requested final k;
+- `rank_constant=0`;
+- `lexical_weight=0.65`, `semantic_weight=0.35`.
+
+The loader checks that lexical and semantic indexes contain the same original
+chunks before combining them. The two retrievers are loaded once and reused
+within a batch. Both run on CPU. These tuning settings are currently configured
+in Python, not exposed as CLI flags. BM25 remains the CLI default.
+
+With both indexes already built:
+
+```bash
+uv run python -m src search_dataset \
+  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
+  --method hybrid \
+  --semantic_index_path data/processed/semantic_index.pt \
+  --save_directory data/output/experiments/hybrid/weighted_65_35/UnansweredQuestions \
+  --k 5
+
+./moulinette evaluate_student_search_results \
+  data/output/experiments/hybrid/weighted_65_35/UnansweredQuestions/dataset_docs_public.json \
+  data/datasets/AnsweredQuestions/dataset_docs_public.json \
+  --k 5 --max_context_length 2000 --threshold 0.80
+```
+
+For code questions, replace the dataset filename in both commands and use
+`--threshold 0.50`. Always evaluate the directory written by the current run;
+an older output file does not reflect new fusion settings.
+
+Single-query `search` also accepts `--method hybrid`. Saved hybrid source
+results use the existing JSON contract and can be passed to `answer_dataset`;
+use `--device cpu` for a CPU-only generation demonstration. Generation with
+hybrid sources remains to be checked; retrieval scores below do not establish
+answer correctness.
+
+### Bonus 3: incremental indexing
+
+Build the first generation in a separate directory. This command creates both
+chunk and semantic indexes; it does not require the preceding legacy indexes.
+
+```bash
+uv run python -m src index_incremental \
+  --raw_dir data/raw/vllm-0.10.1 \
+  --processed_dir data/output/bonus/incremental \
+  --batch_size 32
+```
+
+Expected on the first run: `Building the first generation...`, chunking and
+encoding progress, followed by an active generation identifier. Artifacts are
+saved under `generations/<id>/`; `current.json` selects the published snapshot.
+
+Run the same command again without changing files. Expected: all tracked files
+are reported unchanged, with zero additions, modifications or deletions and
+no segment encoding progress. The implementation still loads MiniLM, reads and
+hashes source files, and publishes a new generation for an unchanged run.
+
+For a selective-update demonstration, use your editor to make a small change
+to one corpus file, keeping a copy of its original content. Run the same
+indexing command again. Expected: one modified file; only that file's chunks
+and embeddings are rebuilt. Unchanged vectors are retained. Added and deleted
+supported files are also detected. Restore the original source afterward and
+rerun indexing before evaluating against the supplied reference datasets.
+
+Search the active generation:
+
+```bash
+uv run python -m src search \
+  "Which environment variable sets the maximum allowed wheel size?" \
+  --method hybrid \
+  --processed_dir data/output/bonus/incremental \
+  --output_path data/output/bonus/results/incremental_hybrid.json \
+  --k 5
+```
+
+The loader selects matching chunk and semantic files from the active generation.
+Search does not automatically scan the source corpus: run `index_incremental`
+after source changes. To compare against a complete reconstruction:
+
+```bash
+uv run python -m src index_incremental \
+  --raw_dir data/raw/vllm-0.10.1 \
+  --processed_dir data/output/bonus/incremental \
+  --batch_size 32 \
+  --force_rebuild=True
+```
+
+Expected: `Forcing a full reconstruction...` and encoding of all segments.
+Old generations remain on disk. Allow enough time and disk space for full-corpus
+runs; final time, peak RAM and disk measurements must be checked on Ubuntu.
+
+### Bonus 4: persistent BM25 index cache (partial)
+
+After building the incremental generation, run this search command twice:
+
+```bash
+uv run python -m src search \
+  "Which environment variable sets the maximum allowed wheel size?" \
+  --method bm25 \
+  --processed_dir data/output/bonus/incremental \
+  --output_path data/output/bonus/results/cached_bm25.json \
+  --k 5
+```
+
+If no compatible cache exists, the first run shows `Tokenizing` and saves
+`data/output/bonus/incremental/cache/bm25/<generation_id>.json`.
+The second restores BM25 statistics without corpus tokenization. Source rankings
+and scores should be identical. `k` is an upper bound: BM25 returns only chunks
+with positive scores. Hybrid search shares the same lexical cache when its
+BM25 settings match.
+
+The cache stores document lengths, term frequencies, IDF weights and metadata.
+Each query still requires tokenization, scoring and ranking. A different
+generation selects another cache; incompatible settings trigger reconstruction.
+Legacy indexes without `current.json` do not use this cache.
+
+For recovery testing, locate the active identifier in `current.json`, back up
+its cache JSON, then replace that cache's contents with invalid JSON in your
+editor. Repeat the search: expect `BM25 cache unusable; rebuilding`, corpus
+tokenization and unchanged results. Repeat once more: the repaired cache should
+be reused without the warning or tokenization progress. Modify only the derived
+cache, not the generation artifacts. Cache write failures do not prevent
+searching with newly built statistics.
+
+Query-result caching remains to be implemented. Reusing statistics has been
+checked, but cold-start improvements still require timing measurements.
+
+### Bonus retrieval measurements
+
+#### Semantic retrieval measurements
 
 Full-corpus semantic retrieval was evaluated on CPU on 23 November 2026,
 using the same public datasets, original chunks and `k=5`:
@@ -479,7 +702,7 @@ no information beyond recall@5 for this experiment.
 The index and retrieval are functional on CPU; ranking quality and answer
 grounding remain separate evaluation concerns. Hybrid experiments follow below.
 
-### Hybrid tuning results
+#### Hybrid tuning results
 
 Experiments used the same 20 candidates per method, k=5 and the official
 moulinette on both public datasets. Candidate retrieval was reused so that
@@ -517,45 +740,25 @@ Identical recall values do not imply identical rankings. A dedicated full
 hybrid command latency/memory benchmark remains to be recorded; parameter
 sweep timings with reused candidates are not equivalent to fresh CLI runs.
 
-### Answer quality and limitations
+### Bonus validation
 
-Manual inspection matched five code questions by `question_id` against the
-reference answers and inspected the supplied passages. It revealed both
-retrieval and generation limitations:
+```bash
+uv run python -m pytest -q
+make lint
+```
 
-- Missing precise evidence can lead to an incorrect generalization or a useful
-  abstention instead of the requested answer.
-- Qwen can identify the correct configuration flag but invert its conditional
-  behavior even when the relevant code is present.
-- A correct value may be justified with a passage from the wrong function.
-- An otherwise correct answer may omit details shown in the evidence.
+Before submission, validate the full corpus on the school's Ubuntu Lenovo:
+initial indexing, unchanged and single-file updates, all three retrieval methods,
+and equivalence with a full reconstruction. Measure time, peak RAM and disk use.
+Restore the original corpus before the mandatory evaluation. Automated tests
+include fake encoders and do not replace real-model validation. Local HTTP API
+instructions will be added when that bonus is implemented.
 
-This small consecutive sample is diagnostic, not an answer-accuracy estimate.
-Exact text equality with the reference is not an appropriate correctness
-metric: equivalent wording is acceptable, while a changed condition or API
-name can make a similar-looking answer wrong. Retrieval recall, factual
-correctness and grounding must be checked separately. Qwen's small size and
-the 256-token output cap also limit reasoning and completeness.
-
-## Challenges faced
-
-- **Matching natural language to code identifiers:** retaining both complete
-  identifiers and their components improves lexical matching without discarding
-  exact API names.
-- **Preserving source provenance:** keeping exact paths and character ranges
-  makes retrieved evidence traceable and compatible with the reference grader.
-- **Separating characters from tokens:** chunk limits are enforced in characters,
-  while the complete model prompt is measured with Qwen's tokenizer.
-- **Moving generation to GPU:** both model weights and input tensors must use
-  the same device; moving only the inputs caused a device mismatch during
-  development. Explicit placement and device-dependent dtype resolved it.
-- **Checking answers beyond successful execution:** manual inspection exposed
-  incorrect reasoning and weak citations that the retrieval moulinette does
-  not evaluate.
-
-The mandatory lexical RAG pipeline, optional CPU semantic indexing/retrieval
-and weighted hybrid retrieval are implemented. Incremental indexing,
-persistent query caching and a local HTTP API are not implemented. Remaining work and
+The mandatory lexical RAG pipeline, CPU semantic and hybrid retrieval,
+generation-based incremental indexing and a persistent BM25 index cache are
+implemented. Query-result caching and a local HTTP API remain to be implemented;
+the caching bonus is therefore not complete. Full-corpus incremental performance
+and final Ubuntu validation remain to be checked. Remaining work and the
 validation checklist are tracked in `bonus_rag.md`.
 
 ## Resources

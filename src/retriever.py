@@ -6,6 +6,12 @@ from tqdm import tqdm
 from src.models import ChunkIndex, ScoredChunk
 from src.tokenizer import tokenize
 
+from src.index_cache import (
+    LexicalCacheData,
+    LexicalCacheMetadata,
+    restore_lexical_cache
+)
+
 
 class Retriever:
     """Keep corpus chunks aligned with their BM25 representation"""
@@ -42,6 +48,28 @@ class Retriever:
             k1=k1,
             b=b,
         )
+
+    @classmethod
+    def from_cache(
+        cls,
+        index: ChunkIndex,
+        cache: LexicalCacheData,
+        expected: LexicalCacheMetadata,
+    ) -> "Retriever":
+        """REstore lexical retrieval without tokenizing corpus chunks."""
+        if not index.chunks:
+            raise ValueError("Cannot search an empty index")
+
+        bm25 = restore_lexical_cache(cache, expected)
+
+        if bm25.corpus_size != len(index.chunks):
+            raise ValueError("Cache size does not match chunk count")
+
+        retriever = cls.__new__(cls)
+        retriever.chunks = index.chunks
+        retriever.bm25 = bm25
+
+        return retriever
 
     def search(self, query: str, k: int = 5) -> list[ScoredChunk]:
         """Return up to k chunks with strictly positive BM25 scores"""

@@ -14,6 +14,7 @@ from src.generations import (
     prepare_generation,
 )
 from src.indexer import build_index, save_index
+from src.index_cache import load_lexical_cache
 from src.manifest import build_manifest
 from src.models import ChunkIndex
 from src.retrieval import load_retriever
@@ -184,3 +185,70 @@ def test_unknown_method_rejected_before_loading(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="Method must be"):
             load_retriever("unknown", tmp_path, tmp_path / "semantic.pt")
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["bm25", "hybrid"])
+def test_active_retrieval_creates_and_reuses_lexical_cache(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+    method: str,
+) -> None:
+    """Restore the lexical component on the second load, preserving results."""
+    processed, _, _ = saved_artifacts
+    reference, _, _, _, _ = load_active_generation(processed)
+    target = processed / "cache" / "bm25" / f"{reference.generation_id}.json"
+    with patch("src.semantic_retriever.SemanticEncoder",
+               return_value=query_encoder()):
+        first = load_retriever(
+            method, processed, processed / "semantic_index.pt",
+        )
+        expected = first.search("HTTP server port", k=3)
+        assert load_lexical_cache(target).metadata.generation_id == (
+            reference.generation_id
+        )
+        with patch("src.retriever.Retriever.__init__",
+                   side_effect=AssertionError("Unexpected BM25 rebuild")):
+            second = load_retriever(
+                method, processed, processed / "semantic_index.pt",
+            )
+        assert second.search("HTTP server port", k=3) == expected
+    assert not (processed / "generations" / reference.generation_id
+                / "cache").exists()
+
+
+def test_hybrid_reuses_cache_created_by_bm25(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+) -> None:
+    """Both methods share statistics when lexical preparation is identical."""
+    processed, _, _ = saved_artifacts
+    load_retriever("bm25", processed, processed / "semantic_index.pt")
+    with (
+        patch("src.semantic_retriever.SemanticEncoder",
+              return_value=query_encoder()),
+        patch("src.retriever.Retriever.__init__",
+              side_effect=AssertionError("Unexpected BM25 rebuild")),
+    ):
+        hybrid = load_retriever(
+            "hybrid", processed, processed / "semantic_index.pt",
+        )
+        assert hybrid.search("HTTP server port", k=1)
+
+
+def test_new_generation_uses_separate_cache(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+) -> None:
+    """Use a separate cache after the active generation changes."""
+    processed, data, vectors = saved_artifacts
+    first, manifest, index, _, _ = load_active_generation(processed)
+    load_retriever("bm25", processed, processed / "semantic_index.pt")
+    second, _ = prepare_generation(processed, manifest, index, data, vectors)
+    activate_generation(processed, second)
+    load_retriever("bm25", processed, processed / "semantic_index.pt")
+    cache_dir = processed / "cache" / "bm25"
+    assert {path.stem for path in cache_dir.glob("*.json")} == {
+        first.generation_id, second.generation_id,
+    }
+    for reference in (first, second):
+        cache = load_lexical_cache(
+            cache_dir / f"{reference.generation_id}.json",
+        )
+        assert cache.metadata.generation_id == reference.generation_id
