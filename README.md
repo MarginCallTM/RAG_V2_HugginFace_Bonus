@@ -361,7 +361,7 @@ The paths below keep bonus artifacts separate from the mandatory index.
 | 1. Semantic embeddings | Implemented. |
 | 2. Hybrid retrieval | Implemented. |
 | 3. Incremental indexing | Implemented; final full-corpus measurements on Ubuntu pending. |
-| 4. Caching | BM25 index cache implemented; query-result cache and timing measurements pending. |
+| 4. Caching | Persistent BM25 and query-result caches implemented; small-corpus CPU measurements recorded below. Full-corpus validation pending. |
 | 5. Local HTTP API | Not implemented yet. |
 
 ### Bonus architecture
@@ -374,6 +374,8 @@ The paths below keep bonus artifacts separate from the mandatory index.
 | `src/retrieval.py` | Define the shared search Protocol and select BM25, semantic or hybrid retrieval. |
 | `src/fusion.py` | Fuse rankings using weighted Reciprocal Rank Fusion. |
 | `src/hybrid_retriever.py` | Retrieve lexical and semantic candidates, then return fused sources. |
+| `src/index_cache.py`, `src/lexical_cache_service.py` | Persist, validate and restore BM25 statistics. |
+| `src/query_cache.py`, `src/query_cache_service.py` | Identify searches and reuse validated ranked results across CLI processes. |
 
 ### Bonus 1: semantic embeddings
 
@@ -634,7 +636,7 @@ Expected: `Forcing a full reconstruction...` and encoding of all segments.
 Old generations remain on disk. Allow enough time and disk space for full-corpus
 runs; final time, peak RAM and disk measurements must be checked on Ubuntu.
 
-### Bonus 4: persistent BM25 index cache (partial)
+### Bonus 4: persistent index and query-result caches
 
 After building the incremental generation, run this search command twice:
 
@@ -654,21 +656,104 @@ and scores should be identical. `k` is an upper bound: BM25 returns only chunks
 with positive scores. Hybrid search shares the same lexical cache when its
 BM25 settings match.
 
-The cache stores document lengths, term frequencies, IDF weights and metadata.
-Each query still requires tokenization, scoring and ranking. A different
-generation selects another cache; incompatible settings trigger reconstruction.
-Legacy indexes without `current.json` do not use this cache.
+The BM25 index cache stores document lengths, term frequencies, IDF weights and
+metadata. On a query-result cache miss, the question still requires tokenization,
+scoring and ranking. A different generation selects another cache; incompatible
+settings trigger reconstruction. Legacy indexes without `current.json` do not
+use these caches.
 
 For recovery testing, locate the active identifier in `current.json`, back up
 its cache JSON, then replace that cache's contents with invalid JSON in your
 editor. Repeat the search: expect `BM25 cache unusable; rebuilding`, corpus
-tokenization and unchanged results. Repeat once more: the repaired cache should
-be reused without the warning or tokenization progress. Modify only the derived
-cache, not the generation artifacts. Cache write failures do not prevent
-searching with newly built statistics.
+tokenization and unchanged results. The lexical cache is checked while loading
+the retriever, before the query-result cache is consulted. Repeat once more:
+the repaired cache should be reused without the warning or tokenization progress.
+Modify only the derived cache, not the generation artifacts. Cache write failures
+do not prevent searching with newly built statistics.
 
-Query-result caching remains to be implemented. Reusing statistics has been
-checked, but cold-start improvements still require timing measurements.
+Query results are stored under
+`data/output/bonus/incremental/cache/queries/<sha256>.json`. Each entry contains
+the exact question, generation identifier, method, requested `k`, retrieval
+settings and ordered scored chunks. Identical repeated searches reuse these
+results. The three methods have distinct keys; changing BM25 parameters, the
+semantic model metadata or hybrid fusion parameters changes the key as well.
+The question is not lowercased or otherwise normalized for cache identity.
+
+Loaded entries are checked for matching identity, finite ordered scores and
+valid, nonduplicate source chunks belonging to the selected generation.
+Missing, corrupt or incompatible entries trigger normal search and replacement.
+Empty result lists are also cached. A cache hit avoids BM25 scoring, semantic
+query encoding and/or hybrid fusion as applicable, but the current loader still
+initializes the underlying retrievers and MiniLM before checking result entries.
+No Qwen responses are cached. Cache capacity and LRU eviction are intentionally
+deferred: the subject does not explicitly require them. Old files remain on disk.
+
+For a result-cache corruption demonstration, back up an entry, replace its
+contents with invalid JSON in your editor and repeat its exact search. Expect
+`Search cache unusable`, recomputation and the same results. The next call should
+reuse the repaired entry. Successful hit/miss messages use logging level INFO
+and are not shown by default.
+
+#### Small-corpus cache benchmark, 2 December 2026
+
+Measurements reported from a MacBook M2 with 16 GiB RAM, running on CPU.
+The active demonstration generation contains three files (`server.txt`,
+`cache.txt`, `tls.txt`), three chunks and three semantic segments. The query was
+`Which port does the HTTP server listen on?`, with `k=3`.
+
+With that demonstration generation available, reproduce each method separately:
+
+```bash
+uv run python -m notes.bonus.bonus_benchmark_query_cache \
+  --method bm25 \
+  --processed_dir data/output/experiments/incremental/cli_manual/processed \
+  --repeats 20
+
+uv run python -m notes.bonus.bonus_benchmark_query_cache \
+  --method semantic \
+  --processed_dir data/output/experiments/incremental/cli_manual/processed \
+  --repeats 20
+
+uv run python -m notes.bonus.bonus_benchmark_query_cache \
+  --method hybrid \
+  --processed_dir data/output/experiments/incremental/cli_manual/processed \
+  --repeats 20
+```
+
+The script requires an existing active generation. Override `--processed_dir`
+with another generation directory, such as `data/output/bonus/incremental`,
+to test another corpus; the measurements below then no longer apply.
+
+The benchmark loads one retriever, warms it up, and uses an isolated temporary
+query-cache directory. It measures one miss including saving, then alternates
+20 computed searches and 20 cache hits. Times exclude result equality checks.
+
+| Method | Retriever loading (s) | Miss + save (ms) | Computed search median (ms) | Cache-hit median (ms) | Computed / cached |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BM25 | 2.6302 | 3.225 | 0.048 | 0.149 | 0.32x |
+| Semantic | 2.6646 | 7.959 | 3.217 | 0.160 | 20.12x |
+| Hybrid | 2.5885 | 5.503 | 3.657 | 0.419 | 8.73x |
+
+All three runs reported identical ordered results and scores. On this tiny
+corpus, JSON loading, validation and identity/source checks make cached BM25
+about 3.1 times slower than direct scoring, an absolute overhead of 0.101 ms.
+Semantic and hybrid cache hits avoid query-model inference and are faster in
+these runs. These ratios concern warm search only, not the whole CLI command.
+The miss cost includes lookup, search, validation and writing; it is a single
+observation rather than a median. Loading figures exclude imports preceding
+the benchmark timer and do not isolate model loading from index validation.
+
+A separate three-process semantic CLI check using `/usr/bin/time -p` observed
+4.10 s for a miss and 2.50/2.95 s for hits. These preliminary wall-clock times
+also include process startup and model loading; filesystem caches and startup
+variation prevent attributing the entire difference to query caching.
+
+This is a repeated single-question microbenchmark on three chunks, with one
+20-repeat run per method. OS filesystem caches were not cleared. It establishes
+local behavior, not performance or recall on the complete vLLM corpus. Dedicated
+BM25 index-cache cold-start measurements and full-corpus cache measurements on
+the school's Ubuntu Lenovo remain required before final submission. No further
+cache feature is planned before moving on to the HTTP API bonus.
 
 ### Bonus retrieval measurements
 
@@ -755,9 +840,9 @@ include fake encoders and do not replace real-model validation. Local HTTP API
 instructions will be added when that bonus is implemented.
 
 The mandatory lexical RAG pipeline, CPU semantic and hybrid retrieval,
-generation-based incremental indexing and a persistent BM25 index cache are
-implemented. Query-result caching and a local HTTP API remain to be implemented;
-the caching bonus is therefore not complete. Full-corpus incremental performance
+generation-based incremental indexing, a persistent BM25 index cache and
+query-result caching are implemented. The local HTTP API remains to be built.
+Small-corpus cache measurements are recorded above; full-corpus performance
 and final Ubuntu validation remain to be checked. Remaining work and the
 validation checklist are tracked in `bonus_rag.md`.
 

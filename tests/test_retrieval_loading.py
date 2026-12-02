@@ -17,6 +17,8 @@ from src.indexer import build_index, save_index
 from src.index_cache import load_lexical_cache
 from src.manifest import build_manifest
 from src.models import ChunkIndex
+from src.query_cache import SearchCacheEntry
+from src.query_cache_service import CachedSearchRetriever
 from src.retrieval import load_retriever
 from src.semantic_index import (
     SemanticIndexData,
@@ -252,3 +254,73 @@ def test_new_generation_uses_separate_cache(
             cache_dir / f"{reference.generation_id}.json",
         )
         assert cache.metadata.generation_id == reference.generation_id
+
+
+@pytest.mark.parametrize("method", ["bm25", "semantic", "hybrid"])
+def test_query_results_persist_across_retriever_loads(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+    method: str,
+) -> None:
+    """Reuse saved results through the public loader without ranking again."""
+    processed, _, _ = saved_artifacts
+    semantic_path = processed / "semantic_index.pt"
+    with patch("src.semantic_retriever.SemanticEncoder",
+               return_value=query_encoder()):
+        first = load_retriever(method, processed, semantic_path)
+        assert isinstance(first, CachedSearchRetriever)
+        expected = first.search("HTTP server port", k=2)
+        files = list((processed / "cache" / "queries").glob("*.json"))
+        assert len(files) == 1
+        entry = SearchCacheEntry.model_validate_json(files[0].read_text())
+        assert entry.key.method == method
+        second = load_retriever(method, processed, semantic_path)
+        assert isinstance(second, CachedSearchRetriever)
+        with patch.object(second.retriever, "search",
+                          side_effect=AssertionError("Ranking repeated")):
+            assert second.search("HTTP server port", k=2) == expected
+
+
+def test_query_cache_is_separate_for_each_method(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+) -> None:
+    """Identical questions must not mix lexical, semantic and fused scores."""
+    processed, _, _ = saved_artifacts
+    with patch("src.semantic_retriever.SemanticEncoder",
+               return_value=query_encoder()):
+        for method in ("bm25", "semantic", "hybrid"):
+            retriever = load_retriever(
+                method, processed, processed / "semantic_index.pt",
+            )
+            retriever.search("HTTP server port", k=2)
+    entries = [
+        SearchCacheEntry.model_validate_json(path.read_text())
+        for path in (processed / "cache" / "queries").glob("*.json")
+    ]
+    assert {entry.key.method for entry in entries} == {
+        "bm25", "semantic", "hybrid",
+    }
+
+
+def test_query_cache_does_not_cross_generation_boundary(
+    saved_artifacts: tuple[Path, SemanticIndexData, torch.Tensor],
+) -> None:
+    """Changing the published generation forces a new result computation."""
+    processed, data, vectors = saved_artifacts
+    semantic_path = processed / "semantic_index.pt"
+    first, manifest, index, _, _ = load_active_generation(processed)
+    load_retriever("bm25", processed, semantic_path).search("HTTP server port")
+    second, _ = prepare_generation(processed, manifest, index, data, vectors)
+    activate_generation(processed, second)
+    retriever = load_retriever("bm25", processed, semantic_path)
+    assert isinstance(retriever, CachedSearchRetriever)
+    with patch.object(retriever.retriever, "search",
+                      wraps=retriever.retriever.search) as search:
+        retriever.search("HTTP server port")
+        search.assert_called_once()
+    entries = [
+        SearchCacheEntry.model_validate_json(path.read_text())
+        for path in (processed / "cache" / "queries").glob("*.json")
+    ]
+    assert {entry.key.generation_id for entry in entries} == {
+        first.generation_id, second.generation_id,
+    }

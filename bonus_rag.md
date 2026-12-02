@@ -1,11 +1,49 @@
 # Plan des bonus — RAG against the machine
 
-## Priorité active — bonus 4 (cache), 30 novembre 2026
+## Priorité active — bonus 5 (API HTTP), 2 décembre 2026
 
-L'élève reporte les mesures du corpus complet sur Lenovo de 42, prévues
-le 1er décembre. Commencer maintenant le bonus cache par la théorie seulement,
-avant toute implémentation. Le bonus 3 reste à valider à l'échelle du corpus
-complet ; les succès sur petit corpus ne constituent pas un benchmark final.
+Cette mise à jour prévaut sur les points de reprise historiques ci-dessous.
+Le bonus 4 est implémenté et testé sur petit corpus avec MiniLM réel sur CPU.
+L'élève décide de passer au bonus 5 maintenant et de reporter les mesures du
+corpus complet sur les Lenovo de 42 avant le rendu. Le cache BM25 des statistiques
+et le cache des résultats persistent entre processus CLI. Les générations restent
+les index de référence ; les caches sont dérivés et reconstructibles.
+
+Fichiers récents : `src/query_cache.py`, `src/query_cache_service.py`, branchement
+dans `src/retrieval.py`, tests `tests/test_query_cache.py`,
+`tests/test_query_cache_service.py`, `tests/test_retrieval_loading.py` et expérience
+`notes/bonus/bonus_benchmark_query_cache.py`. Les clés incluent génération,
+question exacte, méthode, k et configuration réellement utilisée. Les résultats
+sont validés (identité, scores, ordre, sources et doublons), puis réutilisés ;
+les entrées absentes ou invalides sont recalculées. Les résultats vides sont cachés.
+Le retriever et MiniLM sont encore chargés avant la consultation des résultats.
+
+Dernière suite complète réellement exécutée : **552 tests passent en 58,98 s** ;
+`make lint` passe sur **111 fichiers Python**. Ce contrôle précède la création du
+script de benchmark ; les vérifications courantes pourront actualiser ces chiffres.
+Les essais CLI réels des trois méthodes donnent les mêmes résultats sur deux
+appels successifs et trois fichiers distincts de cache.
+
+Benchmark utilisateur sur MacBook M2 16 Gio, 3 chunks, question fixe, k=3,
+20 répétitions après échauffement :
+
+| Méthode | Calcul médian (ms) | Cache médian (ms) | Rapport calcul/cache |
+| --- | ---: | ---: | ---: |
+| BM25 | 0,048 | 0,149 | 0,32x |
+| Sémantique | 3,217 | 0,160 | 20,12x |
+| Hybride | 3,657 | 0,419 | 8,73x |
+
+Résultats et scores identiques dans les trois cas. BM25 est plus lent avec cache
+sur ce corpus minuscule (lecture/validation plus chère que son calcul). Ces
+rapports excluent le chargement ; ce ne sont pas des gains de toute la CLI.
+Commandes, chargement, miss et limites détaillés dans le README en anglais.
+
+**À faire avant rendu sur Lenovo :** corpus complet, mesures comparatives du
+cache d'index BM25 au démarrage et du cache des résultats, identité des sorties,
+validation mandatory et incrémentale. Aucun gain du cache BM25 au démarrage
+n'a encore été mesuré séparément. Pas de LRU, limite de capacité, option CLI de
+désactivation ou nettoyage automatique : améliorations facultatives reportées,
+non imposées explicitement par le sujet. Ne pas les présenter comme livrées.
 
 ### Rappel obligatoire avant le rendu final — revenir au benchmark bonus 3
 
@@ -39,12 +77,10 @@ petit corpus : 3 fichiers, 2 batches, nouvelle génération active,
 1,49 s. Les ajouts/suppressions/modifications et la relance sans encodage ont
 également été observés. Aucun benchmark complet n'a été lancé par l'assistant.
 
-Bonus 4 : distinguer cache des structures d'index (démarrage) et cache des
-résultats de recherche (questions répétées). Expliquer hit/miss, clés liées à
-génération/configuration, invalidation et éviction bornée. Les générations
-publiées sont des artefacts de référence ; les caches sont dérivés et
-reconstructibles. Ne pas assimiler les seules sauvegardes `.json`/`.pt` à
-une implémentation complète du bonus cache. Bonus 5 API reste à réaliser.
+Bonus 4 : distinguer les structures BM25 et les résultats de recherche.
+L'éviction LRU a été volontairement écartée pour rester dans le périmètre du
+sujet. Prochaine séance : théorie de l'API HTTP, contrat des routes, puis
+implémentation progressive avec réutilisation des services existants.
 
 ## Point de reprise actualisé — 30 novembre 2026
 
@@ -1036,33 +1072,31 @@ correcte et travail évité sur les fichiers inchangés.
 ## 4. Bonus : cache d'index et de requêtes
 
 **Exigé :** mettre en cache l'index et les résultats de recherche pour accélérer
-le démarrage et les requêtes répétées. Le simple fichier de chunks mandatory
-ne constitue pas, à lui seul, tout ce bonus.
+le démarrage et les requêtes répétées. Implémentation terminée dans le périmètre
+retenu ; validation finale complète reportée sur Lenovo avant rendu.
 
-- [ ] Mesurer séparément lecture JSON, tokenisation, construction BM25, chargement
-      des vecteurs et recherche afin de cibler les coûts réels.
-- [ ] Définir une révision d'index issue du contenu et de la configuration.
-- [ ] Choisir un format local pour réutiliser les structures nécessaires au
-      démarrage ; valider format/version avant utilisation.
-- [ ] Si une sérialisation exécutable est choisie, ne charger que des artefacts
-      locaux de confiance ; privilégier des formats de données quand possible.
-- [ ] Ajouter un cache borné de recherches, avec clé incluant question, k,
-      méthode, paramètres et révision d'index.
-- [ ] Préserver la sémantique de la question dans la construction de la clé.
-- [ ] Invalider les caches après mise à jour incrémentale ou changement de modèle,
-      tokenizer, fusion ou configuration affectant les résultats.
-- [ ] Décider explicitement quels caches persistent entre deux processus CLI,
-      pour accélérer aussi les appels séparés et pas uniquement un serveur vivant.
-- [ ] Prévoir désactivation, nettoyage et repli propre si le cache est absent
-      ou corrompu ; ignorer les fichiers de cache dans Git.
-- [ ] Tester hit/miss, invalidation, taille maximale, corruption et égalité des
-      résultats avec le cache désactivé.
-- [ ] Mesurer démarrage à cache absent puis présent, et requête nouvelle puis répétée,
-      sans confondre ces mesures avec les caches du système d'exploitation.
+- [x] Cache JSON des statistiques BM25 avec métadonnées et restauration sans
+      retokenisation du corpus ; embeddings sémantiques persistés.
+- [x] Clés de résultats incluant génération, question exacte, k, méthode et
+      paramètres réellement utilisés (BM25, modèle, fusion).
+- [x] Persistance entre commandes CLI pour les générations actives ; anciens
+      index sans `current.json` conservant leur comportement historique.
+- [x] Contrôles de format, identité, scores finis, classement, sources et doublons.
+- [x] Repli par recalcul si cache absent/incompatible/corrompu ; panne d'écriture
+      du cache n'empêchant pas de retourner une recherche valide.
+- [x] Tests automatisés de réutilisation/invalidation et essais CLI réels des
+      trois méthodes, avec égalité des résultats ; cache des résultats vides.
+- [x] Benchmark sur petit corpus Mac : chargement distinct, miss+sauvegarde,
+      médianes de calcul et cache sur 20 répétitions, limites dans README.
+- [ ] Mesurer spécifiquement le démarrage BM25 avec/sans statistiques persistées
+      sur corpus complet Lenovo, sans l'assimiler au cache des résultats.
+- [ ] Mesurer les recherches et résultats répétés sur corpus complet Lenovo,
+      vérifier les sorties et consigner machine, commandes, RAM et disque.
 
-Validation : accélération mesurée et résultats identiques, sans servir de
-sources périmées. Le cache de réponses Qwen est facultatif et hors du minimum
-nécessaire pour ce bonus.
+LRU/limite de capacité et commandes de nettoyage/désactivation ne sont pas des
+exigences explicites du sujet et ont été reportées. Pas de cache de réponses Qwen.
+Le chargement actuel prépare encore MiniLM et les index avant la consultation
+des résultats ; ne pas annoncer un évitement de ce coût sur un hit.
 
 ## 5. Bonus : API HTTP locale
 

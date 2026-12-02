@@ -1,9 +1,12 @@
 """Select a retrieval method through a shared search interface."""
 
 from pathlib import Path
-from typing import Protocol
-
-from src.models import ScoredChunk
+from typing import (
+    Protocol,
+    Literal,
+    cast
+)
+from src.models import ScoredChunk, ChunkIndex
 
 
 class SearchRetriever(Protocol):
@@ -28,11 +31,15 @@ def load_retriever(
         raise ValueError("Method must be bm25 or semantic or hybrid")
 
     generation_id: str | None = None
+    generation_index: ChunkIndex | None = None
+    query_cache_dir = processed_dir / "cache" / "queries"
     cache_dir = processed_dir / "cache" / "bm25"
     if (processed_dir / "current.json").exists():
         from src.generations import load_active_generation
 
-        reference, _, _, _, _ = load_active_generation(processed_dir)
+        reference, _, generation_index, _, _ = load_active_generation(
+            processed_dir,
+        )
         generation_id = reference.generation_id
         directory = processed_dir / "generations" / reference.generation_id
         active_semantic_path = directory / "semantic_index.pt"
@@ -54,6 +61,26 @@ def load_retriever(
         processed_dir = directory
         semantic_index_path = active_semantic_path
 
+    def with_search_cache(
+            retriever: SearchRetriever,
+    ) -> SearchRetriever:
+        """Wrap retrieval when a validated generation is available."""
+        if generation_id is None or generation_index is None:
+            return retriever
+
+        from src.query_cache_service import CachedSearchRetriever
+
+        return CachedSearchRetriever(
+            retriever=retriever,
+            index=generation_index,
+            generation_id=generation_id,
+            method=cast(
+                Literal["bm25", "semantic", "hybrid"],
+                method,
+            ),
+            directory=query_cache_dir,
+        )
+
     if method == "bm25":
         from src.indexer import load_index
         from src.retriever import Retriever
@@ -65,16 +92,19 @@ def load_retriever(
 
         from src.lexical_cache_service import load_cached_retriever
 
-        return load_cached_retriever(
+        lexical = load_cached_retriever(
             index,
             generation_id,
             cache_dir / f"{generation_id}.json",
         )
+        return with_search_cache(lexical)
 
     if method == "semantic":
         from src.semantic_retriever import SemanticRetriever
 
-        return SemanticRetriever(semantic_index_path)
+        return with_search_cache(
+            SemanticRetriever(semantic_index_path),
+        )
 
     if method == "hybrid":
         from src.hybrid_retriever import HybridRetriever
@@ -101,7 +131,7 @@ def load_retriever(
                 generation_id,
                 cache_dir / f"{generation_id}.json",
             )
-        return HybridRetriever(
+        hybrid = HybridRetriever(
             lexical=lexical,
             semantic=semantic,
             candidate_k=20,
@@ -109,5 +139,6 @@ def load_retriever(
             lexical_weight=0.65,
             semantic_weight=0.35,
         )
+        return with_search_cache(hybrid)
 
     raise ValueError("Method must be bm25 or semantic or hybrid")
