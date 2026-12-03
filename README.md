@@ -10,8 +10,9 @@ Python, Markdown and text files, retrieves relevant passages with BM25, and
 uses `Qwen/Qwen3-0.6B` to generate answers from those passages.
 
 The pipeline preserves source paths and character ranges, validates exchanged
-data with Pydantic, and exposes its commands through Python Fire. Retrieval
-quality is measured independently from answer quality.
+data with Pydantic, and exposes its commands through Python Fire. A local
+FastAPI server also exposes retrieval and sourced generation. Retrieval quality
+is measured independently from answer quality.
 
 ## Instructions
 
@@ -33,8 +34,9 @@ make install
 The lockfile records dependency versions. On Linux and Windows, the current
 configuration installs PyTorch from its CUDA 13.0 wheel index; macOS uses the
 default package index.
-Generation selects CUDA automatically
-when PyTorch reports it available, otherwise CPU. GPU generation was tested on
+The CLI selects CUDA automatically when PyTorch reports it available,
+otherwise CPU. Use `--device cpu` or `--device cuda` with `answer_dataset`.
+The HTTP server runs Qwen explicitly on CPU. GPU generation was tested on
 an NVIDIA GeForce RTX 4050 Laptop GPU with 6 GB of VRAM. A working NVIDIA driver
 is required for CUDA execution; CPU generation is slower.
 
@@ -74,7 +76,7 @@ Run commands from the project root. Corpus paths must retain the exact
 `data/raw/vllm-0.10.1/` prefix used by the reference datasets. Large data files,
 model weights and generated outputs are not project submission artifacts.
 The model downloads on its first use and is subsequently loaded from the
-Hugging Face cache; it is not stored inside `src/` or `notes/`.
+Hugging Face cache.
 
 ### Example usage: complete pipeline
 
@@ -102,12 +104,12 @@ uv run python -m src evaluate \
   --k 5
 ```
 
-For the official retrieval measurement, place the supplied `moulinette.zip`
-at the repository root. It is not included in the Git clone. On Ubuntu,
-extract the supplied binary, copy it to `moulinette`, and make it executable:
+For the official retrieval measurement on Ubuntu, use the supplied
+`moulinette.zip` archive. The examples below use the executable name
+`moulinette`.
 
 ```bash
-unzip -o moulinette.zip moulinette-ubuntu
+unzip -n moulinette.zip moulinette-ubuntu
 cp moulinette-ubuntu moulinette
 chmod +x moulinette
 ```
@@ -218,8 +220,6 @@ Search outputs follow `StudentSearchResults`; generated outputs follow
 `StudentSearchResultsAndAnswer`. Each answer preserves its `question_id`,
 question text, included `retrieved_sources` and generated `answer`. Source
 ranges use character offsets with an inclusive start and exclusive end.
-The production CLI does not depend on exploratory scripts in `notes/`.
-
 ## Chunking strategy
 
 The maximum chunk size is configurable from 1 to 2,000 **characters**, with a
@@ -307,8 +307,22 @@ benchmark used all 199 public questions plus one repeated question with a
 distinct ID to reach 200 queries. This extra query was used only for timing,
 not for recall evaluation. Search timing includes index loading, BM25
 construction, retrieval and JSON output; it excludes Qwen generation.
-These are single-run development measurements, not hardware-independent
-guarantees. The subject specifies no numerical answer-generation time limit.
+The Lenovo CPU rerun on 3 December 2026 used the same chunk size and question
+counts. The 200-query timing input again used all 199 public questions plus
+one repeated question with a unique ID, kept out of recall evaluation.
+
+| Lenovo CPU operation | Wall time | Peak RSS | Subject limit |
+| --- | ---: | ---: | ---: |
+| Index 1,969 files into 16,736 chunks | 8.95 s | 740 MiB | 300 s |
+| BM25 search over 200 questions at `k=5` | 14.77 s | 825 MiB | 90 s |
+
+These are individual benchmark runs. The subject specifies no numerical
+answer-generation time limit.
+
+A separate Lenovo run with `--max_chunk_size 1500` produced 21,909 chunks.
+At `k=5`, BM25 reached 82.00% recall on docs and 68.69% on code, compared
+with 81.00% and 66.67% at the 2,000-character default. The alternative was
+tested on the same public datasets with the supplied moulinette.
 
 ### Answer quality and limitations
 
@@ -360,9 +374,9 @@ The paths below keep bonus artifacts separate from the mandatory index.
 | --- | --- |
 | 1. Semantic embeddings | Implemented. |
 | 2. Hybrid retrieval | Implemented. |
-| 3. Incremental indexing | Implemented; final full-corpus measurements on Ubuntu pending. |
-| 4. Caching | Persistent BM25 and query-result caches implemented; small-corpus CPU measurements recorded below. Full-corpus validation pending. |
-| 5. Local HTTP API | Not implemented yet. |
+| 3. Incremental indexing | Measured on the full corpus, including unchanged, added, modified and deleted files. |
+| 4. Caching | Persistent BM25 and query-result caches measured on the full corpus and all 199 public queries. |
+| 5. Local HTTP API | Implemented and exercised with Qwen on the campus Lenovo CPU. |
 
 ### Bonus architecture
 
@@ -376,6 +390,7 @@ The paths below keep bonus artifacts separate from the mandatory index.
 | `src/hybrid_retriever.py` | Retrieve lexical and semantic candidates, then return fused sources. |
 | `src/index_cache.py`, `src/lexical_cache_service.py` | Persist, validate and restore BM25 statistics. |
 | `src/query_cache.py`, `src/query_cache_service.py` | Identify searches and reuse validated ranked results across CLI processes. |
+| `src/api.py`, `src/api_models.py`, `src/api_service.py` | Validate HTTP requests and reuse retrievers and Qwen within the server process. |
 
 ### Bonus 1: semantic embeddings
 
@@ -633,8 +648,30 @@ uv run python -m src index_incremental \
 ```
 
 Expected: `Forcing a full reconstruction...` and encoding of all segments.
-Old generations remain on disk. Allow enough time and disk space for full-corpus
-runs; final time, peak RAM and disk measurements must be checked on Ubuntu.
+Old generations remain on disk. Use `/usr/bin/time -v` for elapsed time
+and peak RSS, and `du -sh` on the active generation directory for its size.
+
+#### Full-corpus incremental benchmark on the campus Lenovo
+
+The CPU benchmark used a separate output directory, cached MiniLM weights
+and an encoding batch size of 32. The baseline tracked 1,969 files and
+contained 16,736 chunks and 31,347 semantic segments. One complete generation
+occupied roughly 106–107 MiB on disk.
+
+| Operation | Wall time | Peak RSS | Encoded segments |
+| --- | ---: | ---: | ---: |
+| Build first complete generation | 383.75 s | 4,311 MiB | 31,347 |
+| Update with no file changes | 12.58 s | 1,680 MiB | 0 |
+| Add one synthetic text file | 12.35 s | 1,718 MiB | 1 |
+| Modify that file | 12.45 s | 1,718 MiB | 1 |
+| Remove that file | 12.35 s | 1,658 MiB | 0 |
+
+After removal, the manifest, chunks, segment records and vectors exactly
+matched the unchanged-update snapshot. Against an independent full semantic
+build, chunk order differed. Matching segments by their source ranges and
+segment numbers yielded identical input tokens and vectors across the corpus.
+The restored generation also returned the same ordered top-five source ranges
+as the standalone indexes for all 199 public questions with all three methods.
 
 ### Bonus 4: persistent index and query-result caches
 
@@ -694,66 +731,33 @@ contents with invalid JSON in your editor and repeat its exact search. Expect
 reuse the repaired entry. Successful hit/miss messages use logging level INFO
 and are not shown by default.
 
-#### Small-corpus cache benchmark, 2 December 2026
+#### Full-corpus cache benchmark on the campus Lenovo
 
-Measurements reported from a MacBook M2 with 16 GiB RAM, running on CPU.
-The active demonstration generation contains three files (`server.txt`,
-`cache.txt`, `tls.txt`), three chunks and three semantic segments. The query was
-`Which port does the HTTP server listen on?`, with `k=3`.
+The BM25 benchmark used the 16,736 chunks from one active generation. Across
+three repetitions with chunks already loaded, the median time was **1.783 s**
+to build the BM25 statistics, **0.523 s** to validate and write them, and
+**0.359 s** to read, validate and restore the saved statistics. The cache file
+was 15.82 MiB. Fresh and restored BM25 produced identical ranked chunks and
+scores for all 199 public questions. The operating system's filesystem cache
+was left in its normal state.
 
-With that demonstration generation available, reproduce each method separately:
+The query-result benchmark used the same active generation, all 100 docs and
+99 code questions, and `k=5`. For each method, the benchmark loaded and
+warmed one retriever, measured an uncached pass, then populated an empty
+result cache and read it back in a final pass.
 
-```bash
-uv run python -m notes.bonus.bonus_benchmark_query_cache \
-  --method bm25 \
-  --processed_dir data/output/experiments/incremental/cli_manual/processed \
-  --repeats 20
-
-uv run python -m notes.bonus.bonus_benchmark_query_cache \
-  --method semantic \
-  --processed_dir data/output/experiments/incremental/cli_manual/processed \
-  --repeats 20
-
-uv run python -m notes.bonus.bonus_benchmark_query_cache \
-  --method hybrid \
-  --processed_dir data/output/experiments/incremental/cli_manual/processed \
-  --repeats 20
-```
-
-The script requires an existing active generation. Override `--processed_dir`
-with another generation directory, such as `data/output/bonus/incremental`,
-to test another corpus; the measurements below then no longer apply.
-
-The benchmark loads one retriever, warms it up, and uses an isolated temporary
-query-cache directory. It measures one miss including saving, then alternates
-20 computed searches and 20 cache hits. Times exclude result equality checks.
-
-| Method | Retriever loading (s) | Miss + save (ms) | Computed search median (ms) | Cache-hit median (ms) | Computed / cached |
+| Method | Retriever load | Direct search (199) | Miss and save (199) | Cache hits (199) | Result cache size |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BM25 | 2.6302 | 3.225 | 0.048 | 0.149 | 0.32x |
-| Semantic | 2.6646 | 7.959 | 3.217 | 0.160 | 20.12x |
-| Hybrid | 2.5885 | 5.503 | 3.657 | 0.419 | 8.73x |
+| BM25 | 5.434 s | 11.093 s | 11.487 s | 0.034 s | 1.49 MiB |
+| MiniLM | 5.683 s | 5.319 s | 6.150 s | 0.013 s | 1.35 MiB |
+| Hybrid | 6.290 s | 13.030 s | 12.779 s | 0.039 s | 1.50 MiB |
 
-All three runs reported identical ordered results and scores. On this tiny
-corpus, JSON loading, validation and identity/source checks make cached BM25
-about 3.1 times slower than direct scoring, an absolute overhead of 0.101 ms.
-Semantic and hybrid cache hits avoid query-model inference and are faster in
-these runs. These ratios concern warm search only, not the whole CLI command.
-The miss cost includes lookup, search, validation and writing; it is a single
-observation rather than a median. Loading figures exclude imports preceding
-the benchmark timer and do not isolate model loading from index validation.
-
-A separate three-process semantic CLI check using `/usr/bin/time -p` observed
-4.10 s for a miss and 2.50/2.95 s for hits. These preliminary wall-clock times
-also include process startup and model loading; filesystem caches and startup
-variation prevent attributing the entire difference to query caching.
-
-This is a repeated single-question microbenchmark on three chunks, with one
-20-repeat run per method. OS filesystem caches were not cleared. It establishes
-local behavior, not performance or recall on the complete vLLM corpus. Dedicated
-BM25 index-cache cold-start measurements and full-corpus cache measurements on
-the school's Ubuntu Lenovo remain required before final submission. No further
-cache feature is planned before moving on to the HTTP API bonus.
+All three passes agreed exactly on the ranked chunks and scores for every
+question within each method. The BM25 load includes building and writing its
+statistics cache. The hybrid load reuses those statistics. The three
+search columns exclude loading, warmup and equality checks. Each column
+represents one pass, so timing variation affects individual values. A fresh
+CLI process still pays the retriever startup cost.
 
 ### Bonus 5: local HTTP API
 
@@ -763,55 +767,88 @@ The semantic and hybrid methods require a semantic index in that directory.
 
 ```bash
 RAG_PROCESSED_DIR=data/output/bonus/processed uv run uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+Run the requests in another terminal.
+
+```bash
 curl -fsS http://127.0.0.1:8000/health
 curl -fsS http://127.0.0.1:8000/search -H 'Content-Type: application/json' -d '{"question":"What is PagedAttention?","method":"bm25","k":5}'
 curl -fsS http://127.0.0.1:8000/answer -H 'Content-Type: application/json' -d '{"question":"What is PagedAttention?","method":"bm25","k":5}'
 ```
 
-Both POST routes accept `question`, `method` (default `bm25`), and
-`k` (1–20, default 5). Search returns ranked chunks. Answer returns
-generated text and the source ranges included in the prompt.
+| Route | Successful response |
+| --- | --- |
+| `GET /health` | `{"status":"ok"}` after startup. |
+| `POST /search` | `question`, `method` and ranked `results` with scores. |
+| `POST /answer` | `question`, `method`, `answer` and the source ranges included in the prompt. |
+
+Both POST routes accept a nonblank `question`, a `method` of `bm25`
+(default), `semantic` or `hybrid`, and integer `k` (1–20, default 5).
+Invalid input returns HTTP 422. Expected runtime or file errors during requests
+return HTTP 503. The server requires a readable BM25 index at startup.
 
 The server loads BM25 at startup and the other retrievers on first use.
 Restart the server after rebuilding or publishing an index so all loaded
 retrievers use the same artifacts. Qwen runs on CPU and loads when an answer
 request first finds passages. That request can download model files if they
 are missing from the local cache. The server reuses the loaded model and
-processes one generation at a time.
+processes one generation request at a time. The prompt has a 4,096-token
+total budget, including 256 tokens reserved for generation. With no retrieved
+passages, the server returns an insufficient-evidence response without loading
+Qwen. It also reports insufficient evidence if no passage fits the prompt.
+The default index directory is `data/processed`. When pointed at a directory
+with an active generation, the server uses its generation-aware retrieval caches.
+
+On the campus Lenovo, a BM25 request for “What is PagedAttention?” returned
+generated text and five source ranges from the full vLLM corpus. The answer
+focused on a ROCm backend, so this run verifies the HTTP generation path and
+source format. It supplies one observed example of answer quality.
 
 ### Bonus retrieval measurements
 
-#### Semantic retrieval measurements
+#### Full public datasets on the campus Lenovo
 
-Full-corpus semantic retrieval was evaluated on CPU on 23 November 2026,
-using the same public datasets, original chunks and `k=5`:
+The 3 December 2026 rerun used Ubuntu 22.04.5, an Intel Core Ultra 7 265,
+Python 3.12.13 and the locked dependencies at commit `21f49a1`.
+It used the full vLLM 0.10.1 corpus, 2,000-character chunks, MiniLM on CPU
+and `k=5`.
+`OMP_NUM_THREADS` and `MKL_NUM_THREADS` were both set to 8. Each dataset
+was searched in a separate process with the standalone chunk and semantic
+indexes. GNU time measured process startup, index loading, search and JSON
+output. Recall was scored separately by the supplied Ubuntu moulinette.
 
-| Method | Docs Recall@5 (100 questions) | Code Recall@5 (99 questions) |
-| --- | ---: | ---: |
-| BM25 baseline | 81.00% | 66.67% |
-| MiniLM, maximum segment similarity per chunk | 66.00% | 41.41% |
+| Method | Docs Recall@5 (100 questions) | Docs wall time / peak RSS | Code Recall@5 (99 questions) | Code wall time / peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| BM25 | 81.00% | 8.12 s / 825 MiB | 66.67% | 9.16 s / 825 MiB |
+| MiniLM | 66.00% | 7.10 s / 1,148 MiB | 41.41% | 6.99 s / 1,155 MiB |
+| Weighted hybrid | 83.00% | 14.17 s / 1,349 MiB | 64.65% | 15.10 s / 1,353 MiB |
 
-Semantic indexing encoded 16,736 original chunks in 980 batches of up to
-32 segments. The command reported **306.22 seconds** in total on CPU, including
-approximately 4 minutes 57 seconds in the encoding progress bar. This is an
-additional vector-building measurement, separate from the 10.10-second
-mandatory chunk-indexing baseline. The semantic build alone exceeds 300 seconds;
-it is not presented as satisfying that ceiling for a combined indexing flow.
-Exact segment count, index size, peak memory and full semantic query timings
-remain to be recorded. Small-sample throughput is not used to predict full-corpus
-performance.
+BM25 and hybrid clear the public mandatory recall thresholds of 80% for docs
+and 50% for code. MiniLM alone falls below both thresholds. These are retrieval
+scores. The hybrid parameters were selected using the same public datasets.
 
-The semantic method underperforms BM25 on both datasets and does not reach
-either mandatory recall threshold by itself. A documentation run printed PASS
-with a 0.50 threshold, but the documentation requirement is 0.80: its measured
-66% does not meet that requirement. BM25 remains the validated default.
-Only five results per question were saved, so the displayed recall@10 adds
-no information beyond recall@5 for this experiment.
+The Lenovo semantic build reported **394.32 s** for 16,736 chunks in 980
+batches of up to 32 segments, including the first MiniLM download and about
+6 min 23 s of encoding. The semantic artifact occupies 83.74 MiB.
+The subject's five-minute indexing limit applies to the mandatory full-corpus
+index. The CPU semantic bonus specifies a working vector index and gives no
+separate numerical time limit.
 
-The index and retrieval are functional on CPU; ranking quality and answer
-grounding remain separate evaluation concerns. Hybrid experiments follow below.
+Use GNU time and a separate output directory for each method when repeating
+the dataset benchmark.
 
-#### Hybrid tuning results
+```bash
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 /usr/bin/time -v uv run python -m src search_dataset \
+  --dataset_path data/datasets/UnansweredQuestions/dataset_docs_public.json \
+  --method hybrid \
+  --processed_dir data/output/bonus/processed \
+  --semantic_index_path data/output/bonus/processed/semantic_index.pt \
+  --save_directory data/output/benchmarks/hybrid \
+  --k 5
+```
+
+#### Historical hybrid tuning results
 
 Experiments used the same 20 candidates per method, k=5 and the official
 moulinette on both public datasets. Candidate retrieval was reused so that
@@ -845,9 +882,8 @@ independent held-out evaluation; these gains may not generalize.
 Experiment summaries and raw evaluation logs are generated under
 `data/output/experiments/hybrid/rrf_sweep/` and
 `data/output/experiments/hybrid/weight_sweep_c0/`, ignored by Git.
-Identical recall values do not imply identical rankings. A dedicated full
-hybrid command latency/memory benchmark remains to be recorded; parameter
-sweep timings with reused candidates are not equivalent to fresh CLI runs.
+The sweep reused retrieved candidates. The fresh CLI wall times and memory
+measurements are in the Lenovo table above.
 
 ### Bonus validation
 
@@ -856,23 +892,17 @@ uv run python -m pytest -q
 make lint
 ```
 
-Before submission, validate the full corpus on the school's Ubuntu Lenovo:
-initial indexing, unchanged and single-file updates, all three retrieval methods,
-and equivalence with a full reconstruction. Measure time, peak RAM and disk use.
-Restore the original corpus before the mandatory evaluation. Automated tests
-include fake encoders and do not replace real-model validation. Local HTTP API
-instructions will be added when that bonus is implemented.
+The final API suite was included in a Lenovo run of 581 passing tests.
+Flake8 and mypy also passed on the checkout. The tests emitted the Starlette
+TestClient deprecation warning for its `httpx` fallback. Automated cases
+use simulated encoders and generators where applicable. The CPU runs
+above exercise the real models.
 
-The mandatory lexical RAG pipeline, CPU semantic and hybrid retrieval,
-generation-based incremental indexing, a persistent BM25 index cache and
-query-result caching are implemented. The local HTTP API remains to be built.
-Small-corpus cache measurements are recorded above; full-corpus performance
-and final Ubuntu validation remain to be checked. Remaining work and the
-validation checklist are tracked in `bonus_rag.md`.
+The Lenovo benchmark logs, timing files, scripts and generated results are
+kept locally under `data/output/experiments/lenovo_full/`, which Git ignores.
 
 ## Resources
 
-- Project `subject.pdf`: mandatory interfaces, data models and evaluation rules.
 - [Python AST documentation](https://docs.python.org/3/library/ast.html): Python
   syntax-tree traversal for structural chunking.
 - [Pydantic documentation](https://docs.pydantic.dev/latest/): validated data

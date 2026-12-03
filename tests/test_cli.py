@@ -35,8 +35,16 @@ def test_index_cli_rejects_invalid_size() -> None:
     assert "Traceback" not in result.stderr
 
 
-def test_index_cli_accepts_configurable_paths(tmp_path: Path) -> None:
+def test_index_cli_accepts_configurable_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Build an index using explicitly supplied input and output paths."""
+    monkeypatch.setenv("PYTHONPATH", str(PROJECT_ROOT))
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "guide.md").write_text(
+        "# Guide\n\nExample text.\n", encoding="utf-8",
+    )
     processed_dir = tmp_path / "processed"
 
     result = subprocess.run(
@@ -46,13 +54,13 @@ def test_index_cli_accepts_configurable_paths(tmp_path: Path) -> None:
             "src",
             "index",
             "--raw_dir",
-            "notes",
+            str(corpus),
             "--processed_dir",
             str(processed_dir),
             "--max_chunk_size",
             "500",
         ],
-        cwd=PROJECT_ROOT,
+        cwd=tmp_path,
         capture_output=True,
         text=True,
     )
@@ -64,7 +72,7 @@ def test_index_cli_accepts_configurable_paths(tmp_path: Path) -> None:
     assert index.max_chunk_size == 500
     assert index.chunks
     assert all(
-        chunk.file_path.startswith("notes/")
+        chunk.file_path == "corpus/guide.md"
         for chunk in index.chunks
     )
 
