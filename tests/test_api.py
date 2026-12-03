@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api import app
-from src.api_models import QuestionRequest, SearchResponse
+from src.api_models import AnswerResponse, QuestionRequest, SearchResponse
 
 
 @pytest.fixture
@@ -117,3 +117,36 @@ def test_get_cannot_invoke_search(
     client, service = client_service
     assert client.get("/search").status_code == 405
     service.search.assert_not_called()
+
+
+def test_answer_passes_validated_request_to_shared_service(
+    client_service: tuple[TestClient, Mock],
+) -> None:
+    client, service = client_service
+    result = AnswerResponse(
+        question="Which port?", method="hybrid", answer="9000", sources=[],
+    )
+    service.answer.return_value = result
+    payload = {"question": "Which port?", "method": "hybrid", "k": 3}
+
+    response = client.post("/answer", json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == result.model_dump()
+    service.answer.assert_called_once_with(QuestionRequest.model_validate(
+        payload,
+    ))
+
+
+def test_answer_model_failure_returns_service_unavailable(
+    client_service: tuple[TestClient, Mock],
+) -> None:
+    client, service = client_service
+    service.answer.side_effect = RuntimeError("private model details")
+
+    response = client.post("/answer", json={"question": "Which port?"})
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Answer service is temporarily unavailable",
+    }

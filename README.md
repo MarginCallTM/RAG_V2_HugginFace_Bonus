@@ -755,6 +755,30 @@ BM25 index-cache cold-start measurements and full-corpus cache measurements on
 the school's Ubuntu Lenovo remain required before final submission. No further
 cache feature is planned before moving on to the HTTP API bonus.
 
+### Bonus 5: local HTTP API
+
+Start the server from the repository root after building the chunk index.
+Set `RAG_PROCESSED_DIR` to the directory containing the index artifacts.
+The semantic and hybrid methods require a semantic index in that directory.
+
+```bash
+RAG_PROCESSED_DIR=data/output/bonus/processed uv run uvicorn src.api:app --host 127.0.0.1 --port 8000
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/search -H 'Content-Type: application/json' -d '{"question":"What is PagedAttention?","method":"bm25","k":5}'
+curl -fsS http://127.0.0.1:8000/answer -H 'Content-Type: application/json' -d '{"question":"What is PagedAttention?","method":"bm25","k":5}'
+```
+
+Both POST routes accept `question`, `method` (default `bm25`), and
+`k` (1–20, default 5). Search returns ranked chunks. Answer returns
+generated text and the source ranges included in the prompt.
+
+The server loads BM25 at startup and the other retrievers on first use.
+Restart the server after rebuilding or publishing an index so all loaded
+retrievers use the same artifacts. Qwen runs on CPU and loads when an answer
+request first finds passages. That request can download model files if they
+are missing from the local cache. The server reuses the loaded model and
+processes one generation at a time.
+
 ### Bonus retrieval measurements
 
 #### Semantic retrieval measurements

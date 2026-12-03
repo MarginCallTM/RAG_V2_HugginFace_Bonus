@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 from typing import Literal
 
-from src.api_models import QuestionRequest, SearchResponse
+from src.api_models import AnswerResponse, QuestionRequest, SearchResponse
 from src.api_service import ApiService
 
 
@@ -70,4 +70,21 @@ def search(
         raise HTTPException(
             status_code=503,
             detail="Search service is temporarily unavailable",
+        ) from error
+
+
+@app.post("/answer", response_model=AnswerResponse)
+def answer(payload: QuestionRequest, request: Request) -> AnswerResponse:
+    """Generate a sourced answer through the shared service."""
+    service = cast(ApiService, request.app.state.service)
+
+    try:
+        return service.answer(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except (OSError, RuntimeError, ImportError) as error:
+        logger.exception("Answer request failed")
+        raise HTTPException(
+            status_code=503,
+            detail="Answer service is temporarily unavailable",
         ) from error

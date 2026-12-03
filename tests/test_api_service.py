@@ -8,6 +8,52 @@ import pytest
 from src.api_models import QuestionRequest
 from src.api_service import ApiService
 from src.models import Chunk, ScoredChunk
+from src.prompting import build_prompt
+
+
+def test_answer_reuses_generator_across_requests(tmp_path: Path) -> None:
+    """Keep the method callable and return only the prompt's sources."""
+    request = QuestionRequest(question="Which port?")
+    chunk = Chunk(
+        file_path="server.txt", first_character_index=0,
+        last_character_index=9, text="Port 9000",
+    )
+    retriever = Mock()
+    retriever.search.return_value = [ScoredChunk(chunk=chunk, score=1.0)]
+    prompt = build_prompt(request.question, [chunk])
+    generator = Mock()
+    generator.generate.side_effect = ["9000", "Port 9000"]
+
+    with (
+        patch("src.api_service.load_retriever", return_value=retriever),
+        patch("src.api_service.Generator", return_value=generator) as load,
+        patch("src.api_service.build_budgeted_prompt", return_value=prompt),
+    ):
+        service = ApiService(tmp_path)
+        load.assert_not_called()
+        first = service.answer(request)
+        second = service.answer(request)
+
+    load.assert_called_once_with(device="cpu")
+    assert first.answer == "9000"
+    assert second.answer == "Port 9000"
+    assert first.sources == second.sources == prompt.sources
+
+
+def test_answer_without_hits_does_not_load_generator(tmp_path: Path) -> None:
+    """Return no sources when retrieval finds no passages."""
+    retriever = Mock()
+    retriever.search.return_value = []
+    with (
+        patch("src.api_service.load_retriever", return_value=retriever),
+        patch("src.api_service.Generator") as load,
+    ):
+        service = ApiService(tmp_path)
+        response = service.answer(QuestionRequest(question="Which port?"))
+
+    load.assert_not_called()
+    assert response.sources == []
+    assert response.answer.startswith("Insufficient evidence")
 
 
 def test_default_retriever_is_loaded_once(tmp_path: Path) -> None:
